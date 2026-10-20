@@ -1,0 +1,10 @@
+[package]
+name = "nvmetool"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.104"
+libnvme-sys = "0.9.0"
+log = "0.4.34"
+nix = { version =  "0.31.3", features = ["ioctl"] }
