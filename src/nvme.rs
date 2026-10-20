@@ -86,6 +86,12 @@ struct NvmeCmd {
     result: u64,
 }
 
+impl Drop for NvmeCmd {
+    fn drop(&mut self) {
+        let _ = self.get_data();
+    }
+}
+
 impl NvmeCmd {
     fn attach_data(&mut self, data: Box<[u8]>) -> anyhow::Result<()> {
         ensure!(data.len() <= u32::MAX as usize, "data is too large");
@@ -104,6 +110,12 @@ impl NvmeCmd {
         }
         let slice = unsafe { std::slice::from_raw_parts_mut(std::ptr::with_exposed_provenance_mut(addr as usize), self.data_len as usize) };
         Some(unsafe { Box::from_raw(slice) })
+    }
+
+    fn is_err(&mut self) -> anyhow::Result<()> {
+        let n = std::mem::take(&mut self.result);
+        ensure!(n == 0, "Command failed with {n:x}");
+        Ok(())
     }
 }
 
@@ -135,6 +147,34 @@ impl NvmeCmd {
 
         let Ok(()) = this.attach_data(vec![0u8;0x1000].into_boxed_slice()) else {unreachable!()};
         this
+    }
+
+    fn key_value(nsid: u32, key: Key) -> Self {
+        let cdw2 = u32::from_le_bytes(key.key[0..4].try_into().unwrap());
+        let cdw3 = u32::from_le_bytes(key.key[4..8].try_into().unwrap());
+        let cdw14 = u32::from_le_bytes(key.key[8..12].try_into().unwrap());
+        let cdw15 = u32::from_le_bytes(key.key[12..16].try_into().unwrap());
+        Self {
+            opcode: 0,
+            flags: 0,
+            rsvd1: 0,
+            nsid,
+            cdw2,
+            cdw3,
+            metadata: 0,
+            addr: 0,
+            metadata_len: 0,
+            data_len: 0,
+            cdw10: 0,
+            cdw11: 0,
+            cdw12: 0,
+            cdw13: 0,
+            cdw14,
+            cdw15,
+            timeout_ms: 0,
+            rsvd2: 0,
+            result: 0,
+        }
     }
 }
 
@@ -241,4 +281,109 @@ impl NsDescriptor {
         };
         payload + 4
     }
+}
+
+pub struct Key {
+    len: u8,
+    key: [u8; 16],
+}
+
+impl Key {
+    pub fn from_slice(slice: &[u8]) -> anyhow::Result<Self> {
+        ensure!(slice.len() <= 16, "invalid key length");
+        let mut k_raw = [0;_];
+        k_raw[..slice.len()].copy_from_slice(slice);
+
+        Ok(
+            Self {
+                key: k_raw,
+                len: slice.len() as u8,
+            }
+        )
+    }
+}
+
+pub struct NsHandle<'a> {
+    ctl: &'a NvmeController,
+    nsid: u32,
+    command_set: CommandSet,
+}
+
+impl<'a> NsHandle<'a> {
+
+    pub fn into_cmd_set_handle(self) -> Result<CommandSetHandle<'a>,Self> {
+        match self.command_set {
+            CommandSet::KeyValue => Ok(CommandSetHandle::KeyValue(KeyValueNs { ns_handle: self })),
+            _ => Err(self),
+        }
+    }
+
+
+}
+
+pub enum CommandSetHandle<'a> {
+    KeyValue(KeyValueNs<'a>)
+}
+
+pub struct KeyValueNs<'a> {
+    ns_handle: NsHandle<'a>
+}
+
+impl<'a> KeyValueNs<'a> {
+    pub fn list_commands(&self) -> &'static[&'static str] {
+        &["Delete","Exist","List","Retrieve","Store"]
+    }
+
+    pub fn store(&mut self, key: Key, data: Box<[u8]>) -> anyhow::Result<()> {
+        let mut cmd = NvmeCmd::key_value(self.ns_handle.nsid, key);
+        cmd.opcode = KvOpcode::Store as u8;
+        let _ = cmd.attach_data(data);
+        let _ = unsafe { nvme_io_cmd(self.ns_handle.ctl.file.as_raw_fd(), &mut cmd)? };
+        cmd.is_err()?;
+        Ok(())
+    }
+
+    pub fn list(&mut self, key: Key, out_buff: Box<[u8]>) -> anyhow::Result<Box<[u8]>> {
+        let mut cmd = NvmeCmd::key_value(self.ns_handle.nsid, key);
+        cmd.opcode = KvOpcode::Store as u8;
+        let _ = cmd.attach_data(out_buff)?;
+        let _ = unsafe { nvme_io_cmd(self.ns_handle.ctl.file.as_raw_fd(), &mut cmd)? };
+        cmd.is_err()?;
+        Ok(cmd.get_data().unwrap())
+    }
+
+    pub fn retrieve(&mut self, key: Key, out_buff: Box<[u8]>) -> anyhow::Result<(Box<[u8]>, u64)> {
+        let mut cmd = NvmeCmd::key_value(self.ns_handle.nsid, key);
+        cmd.opcode = KvOpcode::Retrieve as u8;
+        let _ = cmd.attach_data(out_buff);
+        let _ = unsafe { nvme_io_cmd(self.ns_handle.ctl.file.as_raw_fd(), &mut cmd)? };
+        Ok((cmd.get_data().unwrap(),cmd.result))
+    }
+
+    pub fn exist(&mut self, key: Key) -> anyhow::Result<bool> {
+        let mut cmd = NvmeCmd::key_value(self.ns_handle.nsid, key);
+        cmd.opcode = KvOpcode::Exist as u8;
+        let _ = unsafe { nvme_io_cmd(self.ns_handle.ctl.file.as_raw_fd(), &mut cmd)? };
+        if cmd.result == 0 {
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    pub fn delete(&mut self, key: Key) -> anyhow::Result<()> {
+        let mut cmd = NvmeCmd::key_value(self.ns_handle.nsid, key);
+        cmd.opcode = KvOpcode::Delete as u8;
+        let _ = unsafe { nvme_io_cmd(self.ns_handle.ctl.file.as_raw_fd(), &mut cmd)? };
+        cmd.is_err()
+    }
+}
+
+pub enum KvOpcode {
+    Flush = 0,
+    Store = 0x1,
+    Retrieve = 0x2,
+    List = 0x6,
+    Delete = 0x10,
+    Exist = 0x14,
 }
