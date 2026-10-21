@@ -8,15 +8,16 @@ use log::debug;
 const NVME_MAGIC: char = 'N';
 const NVME_ADMIN64_CMD: u8 = 0x47;
 const NVME_IO64_CMD: usize = 0x48;
+const DEFAULT_TIMEOUT: u32 = 500;
 
 
-struct NvmeController {
+pub struct NvmeController {
     file: File,
     namespaces: HashMap<u32, u8>,
 }
 
 impl NvmeController {
-    fn new<P: AsRef<Path>>(path: P) -> anyhow::Result<Self> {
+    pub fn new<P: AsRef<Path>>(path: P) -> anyhow::Result<Self> {
         let ctl = File::open(path)?;
         Ok(
             Self {
@@ -26,18 +27,20 @@ impl NvmeController {
         )
     }
 
-    fn ns_fetch(&mut self) -> anyhow::Result<()> {
+    pub fn ns_fetch(&mut self) -> anyhow::Result<()> {
         let mut last = 0;
-        let exit = false;
-        while !exit {
+        'main: loop {
             let mut cmd = NvmeCmd::identify(last, 2, 0, 0, CommandSet::default());
             let _ = unsafe { nvme_admin_cmd(self.file.as_raw_fd(), &mut cmd)? };
             for i in cmd.get_data().unwrap().chunks(4) {
                 let nsid = u32::from_le_bytes(i.try_into().unwrap());
                 last = nsid;
+                if nsid == 0 {
+                    break 'main;
+                }
 
                 let mut get_descriptors = NvmeCmd::identify(nsid, 3, 0, 0, CommandSet::default());
-                let rc = unsafe { nvme_admin_cmd(self.file.as_raw_fd(), &mut get_descriptors)? };
+                let _ = unsafe { nvme_admin_cmd(self.file.as_raw_fd(), &mut get_descriptors)? };
                 let data = get_descriptors.get_data().unwrap();
 
                 let csi = DescriptorListParser::new(&data)
@@ -50,6 +53,11 @@ impl NvmeController {
         }
 
         Ok(())
+    }
+
+    /// Returns the namespace and associated
+    pub fn namespaces(&self) -> &HashMap<u32, u8> {
+        &self.namespaces
     }
 }
 
@@ -64,6 +72,7 @@ pub enum CommandSet {
     ComputationalPrograms = 4,
 }
 
+#[repr(C)]
 struct NvmeCmd {
     opcode: u8,
     flags: u8,
@@ -140,7 +149,7 @@ impl NvmeCmd {
             cdw13: 0,
             cdw14: 0,
             cdw15: 0,
-            timeout_ms: 0,
+            timeout_ms: DEFAULT_TIMEOUT,
             rsvd2: 0,
             result: 0,
         };
@@ -171,7 +180,7 @@ impl NvmeCmd {
             cdw13: 0,
             cdw14,
             cdw15,
-            timeout_ms: 0,
+            timeout_ms: DEFAULT_TIMEOUT,
             rsvd2: 0,
             result: 0,
         }
