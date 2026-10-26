@@ -1,14 +1,16 @@
+use anyhow::ensure;
 use std::collections::HashMap;
+use std::fmt::{Display, Formatter};
 use std::fs::File;
+use std::iter::FusedIterator;
 use std::os::fd::AsRawFd;
 use std::path::Path;
-use anyhow::ensure;
+use tracing::{error, info, warn};
 
 const NVME_MAGIC: char = 'N';
 const NVME_ADMIN64_CMD: u8 = 0x47;
 const NVME_IO64_CMD: usize = 0x48;
 const DEFAULT_TIMEOUT: u32 = 500;
-
 
 pub struct NvmeController {
     file: File,
@@ -18,12 +20,10 @@ pub struct NvmeController {
 impl NvmeController {
     pub fn new<P: AsRef<Path>>(path: P) -> anyhow::Result<Self> {
         let ctl = File::open(path)?;
-        Ok(
-            Self {
-                file: ctl,
-                namespaces: HashMap::new(),
-            }
-        )
+        Ok(Self {
+            file: ctl,
+            namespaces: HashMap::new(),
+        })
     }
 
     pub fn ns_fetch(&mut self) -> anyhow::Result<()> {
@@ -43,11 +43,25 @@ impl NvmeController {
                 let data = get_descriptors.get_data().unwrap();
 
                 let csi = DescriptorListParser::new(&data)
-                    .find(|e| if let NsDescriptor::CommandSetId(_) = e {true} else {false})
-                    .map(|c| if let NsDescriptor::CommandSetId(e) = c {e} else {unreachable!()} )
+                    .find(|e| {
+                        if let NsDescriptor::CommandSetId(_) = e {
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .map(|c| {
+                        if let NsDescriptor::CommandSetId(e) = c {
+                            e
+                        } else {
+                            unreachable!()
+                        }
+                    })
                     .unwrap_or(CommandSet::default() as u8);
 
-                self.namespaces.insert(nsid,csi);
+                info!("Found NS {nsid} with command set {csi}");
+
+                self.namespaces.insert(nsid, csi);
             }
         }
 
@@ -57,6 +71,28 @@ impl NvmeController {
     /// Returns the namespace and associated
     pub fn namespaces(&self) -> &HashMap<u32, u8> {
         &self.namespaces
+    }
+
+    pub fn ns_handle(&self, nsid: u32) -> Option<NsHandle<'_>> {
+        let cns = *self.namespaces.get(&nsid)?;
+
+        let command_set = match cns {
+            0 => CommandSet::NvmIo,
+            1 => CommandSet::KeyValue,
+            2 => CommandSet::ZonedNameSpace,
+            3 => CommandSet::SubsystemMemory,
+            4 => CommandSet::ComputationalPrograms,
+            e => {
+                warn!("Unknown command set ID: {e}");
+                return None;
+            }
+        };
+
+        Some(NsHandle {
+            ctl: self,
+            nsid,
+            command_set,
+        })
     }
 }
 
@@ -116,7 +152,12 @@ impl NvmeCmd {
         if addr == 0 {
             return None;
         }
-        let slice = unsafe { std::slice::from_raw_parts_mut(std::ptr::with_exposed_provenance_mut(addr as usize), self.data_len as usize) };
+        let slice = unsafe {
+            std::slice::from_raw_parts_mut(
+                std::ptr::with_exposed_provenance_mut(addr as usize),
+                self.data_len as usize,
+            )
+        };
         Some(unsafe { Box::from_raw(slice) })
     }
 
@@ -153,7 +194,9 @@ impl NvmeCmd {
             result: 0,
         };
 
-        let Ok(()) = this.attach_data(vec![0u8;0x1000].into_boxed_slice()) else {unreachable!()};
+        let Ok(()) = this.attach_data(vec![0u8; 0x1000].into_boxed_slice()) else {
+            unreachable!()
+        };
         this
     }
 
@@ -260,10 +303,20 @@ impl<'a> Iterator for DescriptorListParser<'a> {
 
     fn next(&mut self) -> Option<Self::Item> {
         let rc = match (self.raw[self.pos], self.raw[self.pos + 1]) {
-            (1,8) => NsDescriptor::IeeeExtendedUniqueId(u64::from_le_bytes(self.raw[self.pos + 4..self.pos + 4 + 8].try_into().unwrap())),
-            (2,16) => NsDescriptor::NsGloballyUniqueId(u128::from_le_bytes(self.raw[self.pos + 4..self.pos + 4 + 16].try_into().unwrap())),
-            (3,16) => NsDescriptor::NsUuid(u128::from_le_bytes(self.raw[self.pos + 4..self.pos + 4 + 16].try_into().unwrap())),
-            (3,1) => NsDescriptor::CommandSetId(self.raw[self.pos + 4]),
+            (1, 8) => NsDescriptor::IeeeExtendedUniqueId(u64::from_le_bytes(
+                self.raw[self.pos + 4..self.pos + 4 + 8].try_into().unwrap(),
+            )),
+            (2, 16) => NsDescriptor::NsGloballyUniqueId(u128::from_le_bytes(
+                self.raw[self.pos + 4..self.pos + 4 + 16]
+                    .try_into()
+                    .unwrap(),
+            )),
+            (3, 16) => NsDescriptor::NsUuid(u128::from_le_bytes(
+                self.raw[self.pos + 4..self.pos + 4 + 16]
+                    .try_into()
+                    .unwrap(),
+            )),
+            (4, 1) => NsDescriptor::CommandSetId(self.raw[self.pos + 4]),
             _ => return None,
         };
 
@@ -291,23 +344,30 @@ impl NsDescriptor {
     }
 }
 
+#[derive(Copy, Clone, Ord, PartialOrd, Eq, PartialEq, Hash)]
 pub struct Key {
     len: u8,
     key: [u8; 16],
 }
 
+impl Display for Key {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        let n = u128::from_le_bytes(self.key);
+        let width = self.len * 2;
+        write!(f, "{:#0width$x}", n, width = width as usize)
+    }
+}
+
 impl Key {
     pub fn from_slice(slice: &[u8]) -> anyhow::Result<Self> {
         ensure!(slice.len() <= 16, "invalid key length");
-        let mut k_raw = [0;_];
+        let mut k_raw = [0; _];
         k_raw[..slice.len()].copy_from_slice(slice);
 
-        Ok(
-            Self {
-                key: k_raw,
-                len: slice.len() as u8,
-            }
-        )
+        Ok(Self {
+            key: k_raw,
+            len: slice.len() as u8,
+        })
     }
 }
 
@@ -318,28 +378,25 @@ pub struct NsHandle<'a> {
 }
 
 impl<'a> NsHandle<'a> {
-
-    pub fn into_cmd_set_handle(self) -> Result<CommandSetHandle<'a>,Self> {
+    pub fn into_cmd_set_handle(self) -> Result<CommandSetHandle<'a>, Self> {
         match self.command_set {
             CommandSet::KeyValue => Ok(CommandSetHandle::KeyValue(KeyValueNs { ns_handle: self })),
             _ => Err(self),
         }
     }
-
-
 }
 
 pub enum CommandSetHandle<'a> {
-    KeyValue(KeyValueNs<'a>)
+    KeyValue(KeyValueNs<'a>),
 }
 
 pub struct KeyValueNs<'a> {
-    ns_handle: NsHandle<'a>
+    ns_handle: NsHandle<'a>,
 }
 
 impl<'a> KeyValueNs<'a> {
-    pub fn list_commands(&self) -> &'static[&'static str] {
-        &["Delete","Exist","List","Retrieve","Store"]
+    pub fn list_commands(&self) -> &'static [&'static str] {
+        &["Delete", "Exist", "List", "Retrieve", "Store"]
     }
 
     pub fn store(&mut self, key: Key, data: Box<[u8]>) -> anyhow::Result<()> {
@@ -350,29 +407,31 @@ impl<'a> KeyValueNs<'a> {
         Ok(())
     }
 
-    pub fn list(&mut self, key: Key, out_buff: Box<[u8]>) -> anyhow::Result<Box<[u8]>> {
+    pub fn list_raw(&self, key: Key, out_buff: Box<[u8]>) -> anyhow::Result<Box<[u8]>> {
         let mut cmd = NvmeCmd::key_value(self.ns_handle.nsid, KvOpcode::Store, key);
+        cmd.cdw10 = out_buff.len().try_into()?;
         let _ = cmd.attach_data(out_buff)?;
         let _ = unsafe { nvme_io_cmd(self.ns_handle.ctl.file.as_raw_fd(), &mut cmd)? };
         cmd.is_err()?;
         Ok(cmd.get_data().unwrap())
     }
 
+    pub fn list(&self, start_key: Key, buffer: Box<[u8]>) -> anyhow::Result<KeyList> {
+        let out = self.list_raw(start_key, buffer)?;
+        Ok(KeyList { data: out })
+    }
+
     pub fn retrieve(&mut self, key: Key, out_buff: Box<[u8]>) -> anyhow::Result<(Box<[u8]>, u64)> {
         let mut cmd = NvmeCmd::key_value(self.ns_handle.nsid, KvOpcode::Retrieve, key);
         let _ = cmd.attach_data(out_buff);
         let _ = unsafe { nvme_io_cmd(self.ns_handle.ctl.file.as_raw_fd(), &mut cmd)? };
-        Ok((cmd.get_data().unwrap(),cmd.result))
+        Ok((cmd.get_data().unwrap(), cmd.result))
     }
 
-    pub fn exist(&mut self, key: Key) -> anyhow::Result<bool> {
+    pub fn exist(&self, key: Key) -> anyhow::Result<bool> {
         let mut cmd = NvmeCmd::key_value(self.ns_handle.nsid, KvOpcode::Exist, key);
         let _ = unsafe { nvme_io_cmd(self.ns_handle.ctl.file.as_raw_fd(), &mut cmd)? };
-        if cmd.result == 0 {
-            Ok(true)
-        } else {
-            Ok(false)
-        }
+        if cmd.result == 0 { Ok(true) } else { Ok(false) }
     }
 
     pub fn delete(&mut self, key: Key) -> anyhow::Result<()> {
@@ -389,4 +448,50 @@ pub enum KvOpcode {
     List = 0x6,
     Delete = 0x10,
     Exist = 0x14,
+}
+
+pub struct KeyList {
+    data: Box<[u8]>,
+}
+
+impl KeyList {
+    pub fn len(&self) -> usize {
+        u32::from_le_bytes(self.data[0..4].try_into().unwrap()) as usize
+    }
+
+    pub fn iter(&self) -> KeyListIter<'_> {
+        KeyListIter {
+            key_list: self,
+            pos: 4,
+        }
+    }
+
+    pub fn to_raw(self) -> Box<[u8]> {
+        self.data
+    }
+}
+
+pub struct KeyListIter<'a> {
+    key_list: &'a KeyList,
+    pos: usize,
+}
+
+impl Iterator for KeyListIter<'_> {
+    type Item = Key;
+    fn next(&mut self) -> Option<Self::Item> {
+        let key_len = self.key_list.data[self.pos] as usize;
+        let k = Key::from_slice(&self.key_list.data[self.pos + 2..self.pos + 2 + key_len])
+            .inspect_err(|e| error!("Invalid key len, aborting iterator"))
+            .ok()?;
+        self.pos += (key_len + 2).next_multiple_of(4);
+        Some(k)
+    }
+}
+
+impl FusedIterator for KeyListIter<'_> {}
+
+impl ExactSizeIterator for KeyListIter<'_> {
+    fn len(&self) -> usize {
+        self.key_list.len()
+    }
 }
