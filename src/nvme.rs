@@ -8,8 +8,8 @@ use std::path::Path;
 use tracing::{error, info, warn};
 
 const NVME_MAGIC: char = 'N';
-const NVME_ADMIN64_CMD: u8 = 0x47;
-const NVME_IO64_CMD: usize = 0x48;
+const NVME_ADMIN_CMD: u8 = 0x41;
+const NVME_IO_CMD: usize = 0x43;
 const DEFAULT_TIMEOUT: u32 = 500;
 
 pub struct NvmeController {
@@ -126,8 +126,7 @@ struct NvmeCmd {
     cdw14: u32,
     cdw15: u32,
     timeout_ms: u32,
-    rsvd2: u32,
-    result: u64,
+    result: u32,
 }
 
 impl Drop for NvmeCmd {
@@ -190,7 +189,6 @@ impl NvmeCmd {
             cdw14: 0,
             cdw15: 0,
             timeout_ms: DEFAULT_TIMEOUT,
-            rsvd2: 0,
             result: 0,
         };
 
@@ -223,14 +221,13 @@ impl NvmeCmd {
             cdw14,
             cdw15,
             timeout_ms: DEFAULT_TIMEOUT,
-            rsvd2: 0,
             result: 0,
         }
     }
 }
 
-nix::ioctl_readwrite!(nvme_admin_cmd, NVME_MAGIC, NVME_ADMIN64_CMD, NvmeCmd);
-nix::ioctl_readwrite!(nvme_io_cmd, NVME_MAGIC, NVME_IO64_CMD, NvmeCmd);
+nix::ioctl_readwrite!(nvme_admin_cmd, NVME_MAGIC, NVME_ADMIN_CMD, NvmeCmd);
+nix::ioctl_readwrite!(nvme_io_cmd, NVME_MAGIC, NVME_IO_CMD, NvmeCmd);
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 #[repr(u8)]
@@ -425,7 +422,7 @@ impl<'a> KeyValueNs<'a> {
         let mut cmd = NvmeCmd::key_value(self.ns_handle.nsid, KvOpcode::Retrieve, key);
         let _ = cmd.attach_data(out_buff);
         let _ = unsafe { nvme_io_cmd(self.ns_handle.ctl.file.as_raw_fd(), &mut cmd)? };
-        Ok((cmd.get_data().unwrap(), cmd.result))
+        Ok((cmd.get_data().unwrap(), cmd.result as u64))
     }
 
     pub fn exist(&self, key: Key) -> anyhow::Result<bool> {
