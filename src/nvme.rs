@@ -397,7 +397,7 @@ impl<'a> KeyValueNs<'a> {
         &["Delete", "Exist", "List", "Retrieve", "Store"]
     }
 
-    pub fn store(&mut self, key: Key, data: Box<[u8]>) -> anyhow::Result<()> {
+    pub fn store(&self, key: Key, data: Box<[u8]>) -> anyhow::Result<()> {
         let mut cmd = NvmeCmd::key_value(self.ns_handle.nsid, KvOpcode::Store, key);
         let _ = cmd.attach_data(data);
         let _ = unsafe { nvme_io_cmd(self.ns_handle.ctl.file.as_raw_fd(), &mut cmd)? };
@@ -419,7 +419,7 @@ impl<'a> KeyValueNs<'a> {
         Ok(KeyList { data: out })
     }
 
-    pub fn retrieve(&mut self, key: Key, out_buff: Box<[u8]>) -> anyhow::Result<(Box<[u8]>, u64)> {
+    pub fn retrieve(&self, key: Key, out_buff: Box<[u8]>) -> anyhow::Result<(Box<[u8]>, u64)> {
         let mut cmd = NvmeCmd::key_value(self.ns_handle.nsid, KvOpcode::Retrieve, key);
         let _ = cmd.attach_data(out_buff);
         let _ = unsafe { nvme_io_cmd(self.ns_handle.ctl.file.as_raw_fd(), &mut cmd)? };
@@ -432,7 +432,7 @@ impl<'a> KeyValueNs<'a> {
         if cmd.result == 0 { Ok(true) } else { Ok(false) }
     }
 
-    pub fn delete(&mut self, key: Key) -> anyhow::Result<()> {
+    pub fn delete(&self, key: Key) -> anyhow::Result<()> {
         let mut cmd = NvmeCmd::key_value(self.ns_handle.nsid, KvOpcode::Delete, key);
         let _ = unsafe { nvme_io_cmd(self.ns_handle.ctl.file.as_raw_fd(), &mut cmd)? };
         cmd.is_err()
