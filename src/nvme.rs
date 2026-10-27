@@ -460,6 +460,7 @@ impl KeyList {
     pub fn iter(&self) -> KeyListIter<'_> {
         KeyListIter {
             key_list: self,
+            count: 0,
             pos: 4,
         }
     }
@@ -467,21 +468,33 @@ impl KeyList {
     pub fn to_raw(self) -> Box<[u8]> {
         self.data
     }
+
+    pub fn is_last(&self) -> bool {
+        // If we fetch the last key in the previous list,
+        // and it's the last key then this list will only contain that key.
+        // Unless there are no keys, then its `0`
+        u32::from_le_bytes(self.data[0..4].try_into().unwrap()) as usize <= 1
+    }
 }
 
 pub struct KeyListIter<'a> {
     key_list: &'a KeyList,
+    count: u32,
     pos: usize,
 }
 
 impl Iterator for KeyListIter<'_> {
     type Item = Key;
     fn next(&mut self) -> Option<Self::Item> {
+        if self.count as usize == self.key_list.len() {
+            return None;
+        }
         let key_len = self.key_list.data[self.pos] as usize;
         let k = Key::from_slice(&self.key_list.data[self.pos + 2..self.pos + 2 + key_len])
-            .inspect_err(|e| error!("Invalid key len, aborting iterator"))
+            .inspect_err(|e| error!("Invalid key len, aborting iterator - {e}"))
             .ok()?;
         self.pos += (key_len + 2).next_multiple_of(4);
+        self.count += 1;
         Some(k)
     }
 }
