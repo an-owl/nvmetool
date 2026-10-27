@@ -406,7 +406,7 @@ impl<'a> KeyValueNs<'a> {
     }
 
     pub fn list_raw(&self, key: Key, out_buff: Box<[u8]>) -> anyhow::Result<Box<[u8]>> {
-        let mut cmd = NvmeCmd::key_value(self.ns_handle.nsid, KvOpcode::Store, key);
+        let mut cmd = NvmeCmd::key_value(self.ns_handle.nsid, KvOpcode::List, key);
         cmd.cdw10 = out_buff.len().try_into()?;
         let _ = cmd.attach_data(out_buff)?;
         let _ = unsafe { nvme_io_cmd(self.ns_handle.ctl.file.as_raw_fd(), &mut cmd)? };
@@ -416,7 +416,9 @@ impl<'a> KeyValueNs<'a> {
 
     pub fn list(&self, start_key: Key, buffer: Box<[u8]>) -> anyhow::Result<KeyList> {
         let out = self.list_raw(start_key, buffer)?;
-        Ok(KeyList { data: out })
+        let kl = KeyList { data: out };
+        info!("Got key list with length {}", kl.len());
+        Ok(kl)
     }
 
     pub fn retrieve(&self, key: Key, out_buff: Box<[u8]>) -> anyhow::Result<(Box<[u8]>, u64)> {
