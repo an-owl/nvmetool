@@ -201,6 +201,7 @@ impl NvmeCmd {
     fn key_value(nsid: u32, opcode: KvOpcode, key: Key) -> Self {
         let cdw2 = u32::from_le_bytes(key.key[0..4].try_into().unwrap());
         let cdw3 = u32::from_le_bytes(key.key[4..8].try_into().unwrap());
+        let cdw11 = key.len as u32;
         let cdw14 = u32::from_le_bytes(key.key[8..12].try_into().unwrap());
         let cdw15 = u32::from_le_bytes(key.key[12..16].try_into().unwrap());
         Self {
@@ -215,7 +216,7 @@ impl NvmeCmd {
             metadata_len: 0,
             data_len: 0,
             cdw10: 0,
-            cdw11: 0,
+            cdw11,
             cdw12: 0,
             cdw13: 0,
             cdw14,
