@@ -5,7 +5,7 @@ use std::fs::File;
 use std::iter::FusedIterator;
 use std::os::fd::AsRawFd;
 use std::path::Path;
-use tracing::{error, info, warn};
+use tracing::{error, info, instrument, warn};
 
 const NVME_MAGIC: char = 'N';
 const NVME_ADMIN_CMD: u8 = 0x41;
@@ -126,6 +126,11 @@ struct NvmeCmd {
     cdw14: u32,
     cdw15: u32,
     timeout_ms: u32,
+    /// Contains the command result.
+    ///
+    /// If the controller returned a non-zero status then the return code will be [nix::errno::Errno::EFAULT],
+    /// and this field shall contain the status.
+    /// If the command completed successfully then this contains the command specific status.
     result: u32,
 }
 
@@ -393,6 +398,9 @@ pub struct KeyValueNs<'a> {
 }
 
 impl<'a> KeyValueNs<'a> {
+    /// The status when a given key does not exist.
+    const STATUS_KEY_DOES_NOT_EXIST: std::ffi::c_int = 0x87;
+
     pub fn list_commands(&self) -> &'static [&'static str] {
         &["Delete", "Exist", "List", "Retrieve", "Store"]
     }
@@ -423,15 +431,31 @@ impl<'a> KeyValueNs<'a> {
 
     pub fn retrieve(&self, key: Key, out_buff: Box<[u8]>) -> anyhow::Result<(Box<[u8]>, u64)> {
         let mut cmd = NvmeCmd::key_value(self.ns_handle.nsid, KvOpcode::Retrieve, key);
+        cmd.cdw10 = out_buff.len().try_into()?;
         let _ = cmd.attach_data(out_buff);
         let _ = unsafe { nvme_io_cmd(self.ns_handle.ctl.file.as_raw_fd(), &mut cmd)? };
         Ok((cmd.get_data().unwrap(), cmd.result as u64))
     }
 
+    #[instrument(skip_all, fields(key = %key))]
     pub fn exist(&self, key: Key) -> anyhow::Result<bool> {
         let mut cmd = NvmeCmd::key_value(self.ns_handle.nsid, KvOpcode::Exist, key);
-        let _ = unsafe { nvme_io_cmd(self.ns_handle.ctl.file.as_raw_fd(), &mut cmd)? };
-        if cmd.result == 0 { Ok(true) } else { Ok(false) }
+        let rc = unsafe { nvme_io_cmd(self.ns_handle.ctl.file.as_raw_fd(), &mut cmd) };
+        match rc {
+            Ok(0) => {
+                info!(result = cmd.result, "Key is present");
+                Ok(true)
+            }
+            Ok(Self::STATUS_KEY_DOES_NOT_EXIST) => {
+                info!(result = cmd.result, "Key not present");
+                Ok(false)
+            }
+            Ok(e) => anyhow::bail!("Unknown NVMe error {e:#x}"),
+            Err(e) => {
+                error!(result = cmd.result, "Got error code {}", e);
+                Err(e)?
+            }
+        }
     }
 
     pub fn delete(&self, key: Key) -> anyhow::Result<()> {
