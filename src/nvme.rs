@@ -237,6 +237,7 @@ nix::ioctl_readwrite!(nvme_io_cmd, NVME_MAGIC, NVME_IO_CMD, NvmeCmd);
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 #[repr(u8)]
+#[allow(dead_code)]
 pub(crate) enum AdminCommand {
     DeleteIoSubmissionQueue = 0x00,
     CreateIoSubmissionQueue = 0x01,
