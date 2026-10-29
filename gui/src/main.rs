@@ -1,0 +1,603 @@
+use eframe::Frame;
+use egui::menu::{MenuButton, MenuConfig};
+use egui::{PopupCloseBehavior, RichText, ScrollArea, Sense, TextEdit, TextStyle, Ui, WidgetText};
+use egui_extras::Column;
+use nvmetool::nvme::{CommandSetHandle, Key, KeyValueNs, NvmeController};
+use std::collections::{BTreeSet, HashMap};
+use std::fmt::Write as _;
+use std::fs;
+use std::io::Write as _;
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tracing::{error, info, instrument, warn};
+
+fn main() {
+    setup_logging().unwrap();
+    info!("Starting");
+    eframe::run_native(
+        "nvmetool",
+        eframe::NativeOptions::default(),
+        Box::new(|cc| Ok(Box::new(WindowState::new(cc)))),
+    )
+    .unwrap();
+}
+
+struct WindowState {
+    file_path: String,
+    ctl: Option<NvmeController>,
+    sts: String,
+    kv_cache: HashMap<u32, KvCache>,
+
+    selected_namespace: Option<u32>,
+    ns_window: NamespaceWindow,
+}
+
+impl WindowState {
+    fn new(_ctx: &eframe::CreationContext<'_>) -> Self {
+        Self {
+            file_path: String::new(),
+            ctl: None,
+            sts: String::new(),
+            kv_cache: HashMap::new(),
+            selected_namespace: None,
+            ns_window: NamespaceWindow::None,
+        }
+    }
+
+    fn draw_main_dialog(&mut self, ui: &mut Ui) {
+        match self.ctl {
+            None => self.show_ctl(ui),
+            Some(_) => {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        self.draw_ns_table(ui);
+                    });
+
+                    ui.vertical(|ui| {
+                        self.draw_inferior(ui);
+                    });
+                });
+            }
+        }
+    }
+
+    fn show_ctl(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            ui.label("Controller path");
+            ui.add(TextEdit::singleline(&mut self.file_path).hint_text("/dev/nvme0"));
+            if ui.add(egui::widgets::Button::new("Open")).clicked() {
+                if let Err(e) = self.open_ctl() {
+                    self.sts = e.root_cause().to_string();
+                }
+            };
+        });
+    }
+
+    #[instrument(skip(self), fields(name = %self.file_path))]
+    fn open_ctl(&mut self) -> anyhow::Result<()> {
+        let ctl = match NvmeController::new(&self.file_path) {
+            Ok(ctl) => ctl,
+            Err(e) => {
+                error!("Failed to acquire controller {e}");
+                return Err(e);
+            }
+        };
+        info!("Opened file");
+        self.ctl = Some(ctl);
+        let Some(ctl) = &mut self.ctl else {
+            unreachable!()
+        };
+        // On error the NS list is not populated.
+        let _ = ctl
+            .ns_fetch()
+            .inspect_err(|e| error!("Got error {e:?} when fetching namespace list"));
+        Ok(())
+    }
+
+    fn draw_ns_table(&mut self, ui: &mut Ui) {
+        let Some(ref ctl) = self.ctl else {
+            panic!("Attempted to draw NS table but controller not loaded")
+        };
+        let table = egui_extras::TableBuilder::new(ui)
+            .striped(true)
+            .column(Column::auto())
+            .sense(Sense::CLICK)
+            .vscroll(true);
+        let table = table.header(20.0, |mut header| {
+            header.col(|ui| {
+                ui.strong("Namespace");
+            });
+        });
+
+        table.body(|mut body| {
+            for (ns, csi) in ctl.namespaces() {
+                body.row(16.0, |mut row| {
+                    if self.selected_namespace.is_some_and(|n| n == *ns) {
+                        row.set_selected(true)
+                    }
+
+                    row.col(|ui| {
+                        match csi {
+                            1 => ui.label(format!("{ns}")),
+                            _ => ui.label(WidgetText::RichText(Arc::new(
+                                RichText::new(format!("{ns}")).strikethrough(),
+                            ))),
+                        };
+                    });
+
+                    if row.response().clicked() {
+                        self.selected_namespace = Some(*ns);
+                    };
+                })
+            }
+        });
+    }
+
+    fn draw_inferior(&mut self, ui: &mut Ui) {
+        // If the selected NS and the current NS is different, then the user has selected a new NS,
+        // and so we need to update the window state.
+        if !self
+            .selected_namespace
+            .is_some_and(|ns| self.ns_window.is_ns(ns))
+        {
+            self.update_ns_window()
+        }
+
+        match self.ns_window {
+            NamespaceWindow::None => {}
+            NamespaceWindow::Kv(ref mut window_state) => {
+                let Some(cache) = self.kv_cache.get_mut(&window_state.nsid) else {
+                    unreachable!()
+                };
+                let Some(ref ctl) = self.ctl else {
+                    unreachable!()
+                };
+                let Some(Ok(CommandSetHandle::KeyValue(ref kvns))) = ctl
+                    .ns_handle(window_state.nsid)
+                    .map(|ns_handle| ns_handle.into_cmd_set_handle())
+                else {
+                    unreachable!()
+                };
+
+                window_state.draw(cache, kvns, ui);
+            }
+        }
+    }
+
+    /// Upon changing the target NS, this fn must be called to update the namespace window.
+    fn update_ns_window(&mut self) {
+        let Some(ns) = self.selected_namespace else {
+            self.ns_window = NamespaceWindow::None;
+            return;
+        };
+
+        let Some(ref ctl) = self.ctl else {
+            unreachable!()
+        };
+        let Some(cmd_set) = ctl.namespaces().get(&ns) else {
+            panic!("Invalid namespace");
+        };
+
+        match cmd_set {
+            1 => {
+                self.ns_window = NamespaceWindow::Kv(KvKeyListWindow::new(ns));
+
+                let Some(nv_handle) = ctl.ns_handle(ns) else {
+                    warn!("Failed to get NS handle");
+                    self.ns_window = NamespaceWindow::None;
+                    return;
+                };
+                let Ok(CommandSetHandle::KeyValue(kvns)) = nv_handle.into_cmd_set_handle() else {
+                    error!("Failed to get ns command set handle");
+                    self.ns_window = NamespaceWindow::None;
+                    return;
+                };
+
+                match KvCache::new(&kvns) {
+                    Ok(cached) => {
+                        self.kv_cache.entry(ns).or_insert(cached);
+                    }
+                    Err(e) => {
+                        error!("Failed to get NS info for {ns} - err {e}");
+                        self.ns_window = NamespaceWindow::None;
+                        return;
+                    }
+                };
+
+                self.ns_window = NamespaceWindow::Kv(KvKeyListWindow::new(ns));
+            }
+            _ => {}
+        };
+    }
+}
+
+enum NamespaceWindow {
+    None,
+    Kv(KvKeyListWindow),
+}
+
+impl NamespaceWindow {
+    fn is_ns(&self, ns: u32) -> bool {
+        match self {
+            NamespaceWindow::Kv(KvKeyListWindow { nsid, .. }) if *nsid == ns => true,
+            _ => false,
+        }
+    }
+}
+
+impl eframe::App for WindowState {
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut Frame) {
+        egui::CentralPanel::default().show(ui, |ui| {
+            ui.vertical(|ui| {
+                self.draw_main_dialog(ui);
+                ui.label(&self.sts);
+            })
+        });
+    }
+}
+
+struct KvCache {
+    updated: Instant,
+    update_freq: Duration,
+    keys: BTreeSet<Key>,
+}
+
+struct KvKeyListWindow {
+    nsid: u32,
+    selected: Option<Key>,
+    add_menu: Option<AddKey>,
+    key_modal: Option<KeyModal>,
+}
+
+impl KvKeyListWindow {
+    fn new(nsid: u32) -> Self {
+        Self {
+            nsid,
+            selected: None,
+            add_menu: None,
+            key_modal: None,
+        }
+    }
+
+    fn draw(&mut self, cache: &mut KvCache, ns: &KeyValueNs, ui: &mut Ui) {
+        let menuconfig = {
+            let mut mcfg = MenuConfig::new();
+            mcfg.close_behavior = PopupCloseBehavior::CloseOnClickOutside;
+            mcfg
+        };
+        let mut menu = MenuButton::new("Add entry");
+        menu.config = Some(menuconfig);
+
+        menu.ui(ui, |ui| {
+            if let Some((key, data)) = self.add_menu.get_or_insert(AddKey::new()).draw(ui) {
+                match ns.store(key, data.into_boxed_slice()) {
+                    Ok(()) => {
+                        cache.update_keys(&ns).unwrap();
+                        ui.close();
+                    }
+                    Err(e) => error!("Failed to store key: {e}"),
+                }
+            }
+        });
+
+        if let Some(modal) = &mut self.key_modal {
+            egui::modal::Modal::new(egui::Id::unique("Key modal"))
+                .show(ui.ctx(), |ui| modal.draw(ui));
+
+            match modal.action.take() {
+                Some(KeyModalAction::Exist) => match ns.exist(modal.key) {
+                    Ok(state) => modal.exist = Some(state),
+                    Err(e) => {
+                        error!("Got {e} while for 'exist' assuming not present");
+                        modal.exist = Some(false)
+                    }
+                },
+                Some(KeyModalAction::Delete) => match ns.delete(modal.key) {
+                    Ok(_) => {
+                        self.key_modal = None;
+                    }
+                    Err(e) => error!("Failed to delete {e}"),
+                },
+                Some(KeyModalAction::Close) => {
+                    self.key_modal = None;
+                }
+                None => {}
+            }
+        }
+
+        let Ok(_) = cache.try_update_keys(ns) else {
+            error!("Failed to update keys");
+            return;
+        };
+        let table = egui_extras::TableBuilder::new(ui)
+            .id_salt(5555)
+            .striped(true)
+            .vscroll(true)
+            .sense(Sense::CLICK)
+            .column(Column::auto())
+            .header(20.0, |mut header| {
+                header.col(|ui| {
+                    ui.strong("keys");
+                    ui.set_width(100.0)
+                });
+            });
+
+        table.body(|mut body| {
+            for key in cache.keys.iter().rev() {
+                body.row(16.0, |mut row| {
+                    row.col(|ui| {
+                        ui.label(format!("{key}"));
+                    });
+
+                    if self.selected.is_some_and(|n| n == *key) {
+                        info!("Key {key} selected");
+                        row.set_selected(true)
+                    }
+
+                    if row.response().clicked() {
+                        info!("Set selected key {key}");
+                        self.selected = Some(*key);
+                    }
+                    if row.response().double_clicked() {
+                        match KeyModal::new(ns, *key) {
+                            Ok(modal) => self.key_modal = Some(modal),
+                            Err(e) => error!("Failed to get key value {e}"),
+                        }
+                    }
+                })
+            }
+        });
+    }
+}
+
+impl KvCache {
+    const UPDATE_LATENCY: Duration = Duration::from_secs(30);
+
+    fn new(ns: &KeyValueNs) -> anyhow::Result<Self> {
+        let mut this = Self {
+            updated: Instant::now(),
+            update_freq: Self::UPDATE_LATENCY,
+            keys: BTreeSet::new(),
+        };
+
+        this.update_keys(ns)?;
+        Ok(this)
+    }
+
+    /// Checks the keys age, if they're too old updates th keys.
+    fn try_update_keys(&mut self, ns: &KeyValueNs) -> anyhow::Result<()> {
+        if self.updated.elapsed() > self.update_freq {
+            self.update_keys(ns)?;
+            self.updated = Instant::now();
+        }
+        Ok(())
+    }
+
+    fn update_keys(&mut self, ns: &KeyValueNs) -> anyhow::Result<()> {
+        let mut input_buffer = vec![0u8; 0x1000].into_boxed_slice();
+        let Ok(mut last_key) = Key::from_slice(&[]) else {
+            unreachable!()
+        };
+
+        self.keys.clear();
+        loop {
+            let keys = ns.list(last_key, input_buffer)?;
+            for k in keys.iter() {
+                last_key = k;
+
+                self.keys.insert(k);
+            }
+            if keys.is_last() {
+                break Ok(());
+            }
+
+            input_buffer = keys.to_raw();
+        }
+    }
+}
+
+struct AddKey {
+    key_len: String,
+    key_value: String,
+    input_file: String,
+    status: String,
+}
+
+impl AddKey {
+    fn new() -> Self {
+        AddKey {
+            key_len: String::new(),
+            key_value: String::new(),
+            input_file: String::new(),
+            status: String::new(),
+        }
+    }
+
+    fn draw(&mut self, ui: &mut Ui) -> Option<(Key, Vec<u8>)> {
+        ui.vertical(|ui| {
+            let rc = ui
+                .horizontal(|ui| {
+                    ui.add(
+                        TextEdit::singleline(&mut self.key_len)
+                            .hint_text("len")
+                            .char_limit(2)
+                            .desired_width(30.0),
+                    );
+
+                    ui.add(
+                        TextEdit::singleline(&mut self.key_value)
+                            .hint_text("key")
+                            .desired_width(100.0),
+                    );
+                    ui.add(
+                        TextEdit::singleline(&mut self.input_file)
+                            .hint_text("file")
+                            .desired_width(100.0),
+                    );
+
+                    if ui.button("Save").clicked() {
+                        match self.get_status() {
+                            Ok(status) => return Some(status),
+                            Err(sts) => self.status = sts,
+                        };
+                    };
+                    None
+                })
+                .inner;
+            ui.label(&self.status);
+
+            rc
+        })
+        .inner
+    }
+
+    fn get_status(&self) -> Result<(Key, Vec<u8>), String> {
+        let len: usize = self
+            .key_len
+            .parse()
+            .map_err(|_| String::from("Key len is not a number"))?;
+        if len > 16 {
+            return Err(String::from("Key len cannot be greater than 16"));
+        }
+        let value: u128 = self
+            .key_value
+            .parse()
+            .map_err(|_| String::from("Key value is not a number"))?;
+        let mask = (1u128 << (len * 8)) - 1;
+        if !mask & value != 0 {
+            return Err(String::from("Key value is larger than key len"));
+        }
+        // Unreachable because the key len is sanitized.
+        let Ok(k) = Key::from_slice(&value.to_le_bytes()[..len]) else {
+            unreachable!()
+        };
+
+        if self.input_file.is_empty() {
+            Ok((k, Vec::new()))
+        } else {
+            let data = fs::read(&self.input_file).map_err(|e| format!("{}", e))?;
+            Ok((k, data))
+        }
+    }
+}
+
+struct KeyModal {
+    key: Key,
+    key_data_raw: Box<[u8]>,
+    display_string: String,
+    action: Option<KeyModalAction>,
+    exist: Option<bool>,
+}
+
+enum KeyModalAction {
+    Close,
+    Delete,
+    Exist,
+}
+
+impl KeyModal {
+    #[instrument(skip_all, fields(key = %key))]
+    fn new(ns: &KeyValueNs, key: Key) -> anyhow::Result<Self> {
+        let data;
+        info!("Attempting to determine value len");
+        match ns.retrieve(key, vec![].into_boxed_slice()) {
+            Ok((b, 0)) => {
+                info!("Value len is 0 bytes");
+                data = b
+            }
+            Ok((_, len)) => {
+                info!("Value len is {len} bytes");
+                let (value, _) = ns
+                    .retrieve(key, vec![0; len as usize].into_boxed_slice()) // `len` is guaranteed to not be greater than u32::MAX
+                    .map_err(|e| anyhow::format_err!("Failed to retrieve {key}: {e}"))?;
+                data = value;
+            }
+            Err(e) => {
+                error!("Failed");
+                anyhow::bail!("Failed to retrieve key {key}: {e}");
+            }
+        }
+
+        info!("Fetching hexdump for data");
+        let hexdump = std::process::Command::new("hexdump")
+            .args(["-CL"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+
+        hexdump.stdin.as_ref().unwrap().write_all(&data)?;
+        let output = hexdump.wait_with_output()?;
+
+        let display_str = if !output.status.success() {
+            error!("Failed to get hexdump for key {key} - Using raw output");
+            // 3 chars per byte, 2 for nibble 1 for space
+            let mut disp = String::with_capacity(data.len() * 3);
+            for &byte in &data {
+                write!(disp, "{:x} ", byte)?;
+            }
+            disp
+        } else {
+            String::from_utf8_lossy(&output.stdout).to_string()
+        };
+        Ok(Self {
+            key,
+            key_data_raw: data,
+            display_string: display_str,
+            action: None,
+            exist: None,
+        })
+    }
+
+    #[instrument(skip_all)]
+    fn draw(&mut self, ui: &mut Ui) {
+        ui.vertical(|ui| {
+            ScrollArea::vertical().show(ui, |ui| {
+                ui.add(
+                    TextEdit::multiline(&mut self.display_string)
+                        .interactive(false)
+                        .desired_width(1000.0)
+                        .font(TextStyle::Monospace),
+                );
+            });
+            ui.horizontal(|ui| {
+                if ui.button("Delete").clicked() {
+                    self.action = Some(KeyModalAction::Delete);
+                }
+                if ui.button("Save as").clicked() {
+                    if let Some(path) = rfd::FileDialog::new().save_file() {
+                        if let Err(e) = fs::write(&path, &self.key_data_raw) {
+                            error!("Failed to save file to {path}: {e}", path = path.display());
+                        }
+                    }
+                }
+
+                if ui.button(self.check_text()).clicked() {
+                    self.action = Some(KeyModalAction::Exist);
+                }
+                if ui.button("Close").clicked() {
+                    self.action = Some(KeyModalAction::Close);
+                }
+            })
+        });
+    }
+
+    fn check_text(&self) -> String {
+        const EXIST: &str = "Exist";
+        match self.exist {
+            None => EXIST.to_string(),
+            Some(true) => format!("{EXIST} \u{2705}"),
+            Some(false) => format!("{EXIST} \u{274C}"),
+        }
+    }
+}
+
+fn setup_logging() -> anyhow::Result<()> {
+    tracing_subscriber::FmtSubscriber::builder()
+        .with_max_level(tracing::Level::DEBUG)
+        .with_file(true)
+        .with_line_number(true)
+        .with_target(false)
+        .init();
+    Ok(())
+}
