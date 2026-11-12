@@ -12,6 +12,8 @@ const NVME_ADMIN_CMD: u8 = 0x41;
 const NVME_IO_CMD: usize = 0x43;
 const DEFAULT_TIMEOUT: u32 = 500;
 
+pub mod subsys_mem;
+
 pub struct NvmeController {
     file: File,
     namespaces: HashMap<u32, u8>,
@@ -230,6 +232,29 @@ impl NvmeCmd {
             result: 0,
         }
     }
+
+    fn mem_at(nsid: u32, opcode: subsys_mem::SlmOpcode, offset: u64, len: u32) -> Self {
+        Self {
+            opcode: opcode as u8,
+            flags: 0,
+            rsvd1: 0,
+            nsid,
+            cdw2: 0,
+            cdw3: 0,
+            metadata: 0,
+            addr: 0,
+            metadata_len: 0,
+            data_len: 0,
+            cdw10: offset as u32,
+            cdw11: (offset >> 32) as u32,
+            cdw12: len,
+            cdw13: 0,
+            cdw14: 0,
+            cdw15: 0,
+            timeout_ms: 0,
+            result: 0,
+        }
+    }
 }
 
 nix::ioctl_readwrite!(nvme_admin_cmd, NVME_MAGIC, NVME_ADMIN_CMD, NvmeCmd);
@@ -392,6 +417,7 @@ impl<'a> NsHandle<'a> {
 
 pub enum CommandSetHandle<'a> {
     KeyValue(KeyValueNs<'a>),
+    SubsysLocalMemory(subsys_mem::MemNsHandle<'a>),
 }
 
 pub struct KeyValueNs<'a> {
