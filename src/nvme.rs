@@ -260,6 +260,30 @@ impl NvmeCmd {
 nix::ioctl_readwrite!(nvme_admin_cmd, NVME_MAGIC, NVME_ADMIN_CMD, NvmeCmd);
 nix::ioctl_readwrite!(nvme_io_cmd, NVME_MAGIC, NVME_IO_CMD, NvmeCmd);
 
+fn send_io_command(file: &File, cmd: &mut NvmeCmd) -> anyhow::Result<()> {
+    let status = unsafe { nvme_io_cmd(file.as_raw_fd(), cmd)? };
+
+    if status != 0 {
+        // SAFETY: This is safe
+        let errno = unsafe { libnvme_sys::nvme_status_to_errno(status, false) };
+        Err(nix::errno::Errno::from_raw(errno as i32))?
+    };
+
+    Ok(())
+}
+
+fn send_admin_command(file: &File, cmd: &mut NvmeCmd) -> anyhow::Result<()> {
+    let status = unsafe { nvme_admin_cmd(file.as_raw_fd(), cmd)? };
+
+    if status != 0 {
+        // SAFETY: This is safe
+        let errno = unsafe { libnvme_sys::nvme_status_to_errno(status, false) };
+        Err(nix::errno::Errno::from_raw(errno as i32))?
+    };
+
+    Ok(())
+}
+
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 #[repr(u8)]
 #[allow(dead_code)]
