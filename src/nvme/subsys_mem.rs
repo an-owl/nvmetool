@@ -1,6 +1,5 @@
 use crate::nvme::{CommandSet, NsHandle};
 use anyhow::ensure;
-use std::os::fd::AsRawFd;
 
 pub struct MemNsHandle<'a> {
     ns_handle: NsHandle<'a>,
@@ -14,8 +13,8 @@ impl MemNsHandle<'_> {
         let mut cmd = super::NvmeCmd::mem_at(self.ns_handle.nsid, SlmOpcode::Read, pos, len);
         cmd.attach_data(buff)
             .expect("Data should not already be attached");
-        let status = unsafe { super::nvme_io_cmd(self.ns_handle.ctl.file.as_raw_fd(), &mut cmd) }?;
-        ensure!(status == 0, "Command completed with status {}", status);
+        super::send_io_command(&self.ns_handle.ctl.file, &mut cmd)?;
+
         Ok(cmd.get_data().expect("Data vanished"))
     }
 
@@ -43,9 +42,8 @@ impl MemNsHandle<'_> {
         ensure!((pos as u32 | len) & 0b11 != 0, "data must be aligned to 4");
 
         let mut cmd = super::NvmeCmd::mem_at(self.ns_handle.nsid, SlmOpcode::Fill, pos, len);
+        super::send_io_command(&self.ns_handle.ctl.file, &mut cmd)?;
 
-        let status = unsafe { super::nvme_io_cmd(self.ns_handle.ctl.file.as_raw_fd(), &mut cmd)? };
-        ensure!(status == 0, "Command completed with status {}", status);
         Ok(())
     }
 
@@ -53,9 +51,8 @@ impl MemNsHandle<'_> {
         let mut cmd =
             super::NvmeCmd::identify(self.ns_handle.nsid, 5, 0, 0, CommandSet::SubsystemMemory);
         let _ = cmd.attach_data(vec![0; 4096].into_boxed_slice());
-        let status =
-            unsafe { super::nvme_admin_cmd(self.ns_handle.ctl.file.as_raw_fd(), &mut cmd) }?;
-        ensure!(status == 0, "Command completed with status {}", status);
+        super::send_admin_command(&self.ns_handle.ctl.file, &mut cmd)?;
+
         let t = cmd.get_data().expect("Data vanished");
 
         Ok(u64::from_be_bytes(t[0..8].try_into().unwrap()))

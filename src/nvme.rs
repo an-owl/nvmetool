@@ -32,7 +32,7 @@ impl NvmeController {
         let mut last = 0;
         'main: loop {
             let mut cmd = NvmeCmd::identify(last, 2, 0, 0, CommandSet::default());
-            let _ = unsafe { nvme_admin_cmd(self.file.as_raw_fd(), &mut cmd)? };
+            send_admin_command(&self.file, &mut cmd)?;
             for i in cmd.get_data().unwrap().chunks(4) {
                 let nsid = u32::from_le_bytes(i.try_into().unwrap());
                 last = nsid;
@@ -41,7 +41,7 @@ impl NvmeController {
                 }
 
                 let mut get_descriptors = NvmeCmd::identify(nsid, 3, 0, 0, CommandSet::default());
-                let _ = unsafe { nvme_admin_cmd(self.file.as_raw_fd(), &mut get_descriptors)? };
+                send_admin_command(&self.file, &mut get_descriptors)?;
                 let data = get_descriptors.get_data().unwrap();
 
                 let csi = DescriptorListParser::new(&data)
@@ -165,12 +165,6 @@ impl NvmeCmd {
             )
         };
         Some(unsafe { Box::from_raw(slice) })
-    }
-
-    fn is_err(&mut self) -> anyhow::Result<()> {
-        let n = std::mem::take(&mut self.result);
-        ensure!(n == 0, "Command failed with {n:x}");
-        Ok(())
     }
 }
 
@@ -459,8 +453,7 @@ impl<'a> KeyValueNs<'a> {
     pub fn store(&self, key: Key, data: Box<[u8]>) -> anyhow::Result<()> {
         let mut cmd = NvmeCmd::key_value(self.ns_handle.nsid, KvOpcode::Store, key);
         let _ = cmd.attach_data(data);
-        let _ = unsafe { nvme_io_cmd(self.ns_handle.ctl.file.as_raw_fd(), &mut cmd)? };
-        cmd.is_err()?;
+        send_io_command(&self.ns_handle.ctl.file, &mut cmd)?;
         Ok(())
     }
 
@@ -468,8 +461,7 @@ impl<'a> KeyValueNs<'a> {
         let mut cmd = NvmeCmd::key_value(self.ns_handle.nsid, KvOpcode::List, key);
         cmd.cdw10 = out_buff.len().try_into()?;
         let _ = cmd.attach_data(out_buff)?;
-        let _ = unsafe { nvme_io_cmd(self.ns_handle.ctl.file.as_raw_fd(), &mut cmd)? };
-        cmd.is_err()?;
+        send_io_command(&self.ns_handle.ctl.file, &mut cmd)?;
         Ok(cmd.get_data().unwrap())
     }
 
@@ -484,7 +476,7 @@ impl<'a> KeyValueNs<'a> {
         let mut cmd = NvmeCmd::key_value(self.ns_handle.nsid, KvOpcode::Retrieve, key);
         cmd.cdw10 = out_buff.len().try_into()?;
         let _ = cmd.attach_data(out_buff);
-        let _ = unsafe { nvme_io_cmd(self.ns_handle.ctl.file.as_raw_fd(), &mut cmd)? };
+        send_io_command(&self.ns_handle.ctl.file, &mut cmd)?;
         Ok((cmd.get_data().unwrap(), cmd.result as u64))
     }
 
@@ -511,8 +503,7 @@ impl<'a> KeyValueNs<'a> {
 
     pub fn delete(&self, key: Key) -> anyhow::Result<()> {
         let mut cmd = NvmeCmd::key_value(self.ns_handle.nsid, KvOpcode::Delete, key);
-        let _ = unsafe { nvme_io_cmd(self.ns_handle.ctl.file.as_raw_fd(), &mut cmd)? };
-        cmd.is_err()
+        send_io_command(&self.ns_handle.ctl.file, &mut cmd)
     }
 }
 
