@@ -1,24 +1,32 @@
 use crate::nvme::{CommandSet, NsHandle};
 use anyhow::ensure;
+use std::fs::File;
 
 pub struct MemNsHandle<'a> {
     ns_handle: NsHandle<'a>,
 }
 
 impl MemNsHandle<'_> {
-    pub fn read(&self, pos: u64, len: u32) -> anyhow::Result<Box<[u8]>> {
-        ensure!((pos as u32 | len) & 0b11 != 0, "data must be aligned to 4");
+    pub fn read(&self, pos: u64, buf: &[u8]) -> anyhow::Result<()> {
+        ensure!(
+            (pos as usize | buf.len() | (&raw const buf[0]).addr()) & 0b11 != 0,
+            "data must be aligned to 4"
+        );
 
-        let buff = vec![0; len as usize].into_boxed_slice();
-        let mut cmd = super::NvmeCmd::mem_at(self.ns_handle.nsid, SlmOpcode::Read, pos, len);
-        cmd.attach_data(buff)
-            .expect("Data should not already be attached");
+        let mut cmd = super::NvmeCmd::mem_at(
+            self.ns_handle.nsid,
+            SlmOpcode::Read,
+            pos,
+            buf.len().try_into()?,
+        )
+        .attach_data(&buf)
+        .unwrap();
         super::send_io_command(&self.ns_handle.ctl.file, &mut cmd)?;
 
-        Ok(cmd.get_data().expect("Data vanished"))
+        Ok(())
     }
 
-    pub fn write(&self, pos: u64, buf: Box<[u8]>) -> anyhow::Result<()> {
+    pub fn write(&self, pos: u64, buf: &[u8]) -> anyhow::Result<()> {
         ensure!(
             (pos as usize | buf.len()) & 0b11 != 0,
             "data must be aligned to 4"
@@ -29,9 +37,9 @@ impl MemNsHandle<'_> {
             SlmOpcode::Write,
             pos,
             buf.len().try_into()?,
-        );
-        cmd.attach_data(buf)
-            .expect("Data should not already be attached");
+        )
+        .attach_data(&buf)
+        .unwrap();
 
         super::send_io_command(&self.ns_handle.ctl.file, &mut cmd)?;
 
@@ -48,14 +56,14 @@ impl MemNsHandle<'_> {
     }
 
     pub fn len(&self) -> anyhow::Result<u64> {
+        let buf = vec![0; 4096];
         let mut cmd =
-            super::NvmeCmd::identify(self.ns_handle.nsid, 5, 0, 0, CommandSet::SubsystemMemory);
-        let _ = cmd.attach_data(vec![0; 4096].into_boxed_slice());
+            super::NvmeCmd::identify(self.ns_handle.nsid, 5, 0, 0, CommandSet::SubsystemMemory)
+                .attach_data(&buf)
+                .unwrap();
         super::send_admin_command(&self.ns_handle.ctl.file, &mut cmd)?;
 
-        let t = cmd.get_data().expect("Data vanished");
-
-        Ok(u64::from_be_bytes(t[0..8].try_into().unwrap()))
+        Ok(u64::from_be_bytes(buf[0..8].try_into().unwrap()))
     }
 }
 

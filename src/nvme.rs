@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use std::fmt::{Display, Formatter};
 use std::fs::File;
 use std::iter::FusedIterator;
+use std::marker::PhantomData;
 use std::os::fd::AsRawFd;
 use std::path::Path;
 use tracing::{error, info, instrument, warn};
@@ -31,18 +32,24 @@ impl NvmeController {
     pub fn ns_fetch(&mut self) -> anyhow::Result<()> {
         let mut last = 0;
         'main: loop {
-            let mut cmd = NvmeCmd::identify(last, 2, 0, 0, CommandSet::default());
+            let cmd = NvmeCmd::identify(last, 2, 0, 0, CommandSet::default());
+            let data_buff = vec![0; 4096];
+            let mut cmd = cmd.attach_data(&data_buff).unwrap();
             send_admin_command(&self.file, &mut cmd)?;
-            for i in cmd.get_data().unwrap().chunks(4) {
+            drop(cmd);
+            for i in data_buff.chunks(4) {
                 let nsid = u32::from_le_bytes(i.try_into().unwrap());
                 last = nsid;
                 if nsid == 0 {
                     break 'main;
                 }
 
-                let mut get_descriptors = NvmeCmd::identify(nsid, 3, 0, 0, CommandSet::default());
+                let data = vec![0; 4096];
+                let mut get_descriptors = NvmeCmd::identify(nsid, 3, 0, 0, CommandSet::default())
+                    .attach_data(&data)
+                    .unwrap();
                 send_admin_command(&self.file, &mut get_descriptors)?;
-                let data = get_descriptors.get_data().unwrap();
+                drop(get_descriptors);
 
                 let csi = DescriptorListParser::new(&data)
                     .find(|e| {
@@ -110,7 +117,7 @@ pub enum CommandSet {
 }
 
 #[repr(C)]
-struct NvmeCmd {
+struct NvmeCmd<'a> {
     opcode: u8,
     flags: u8,
     rsvd1: u16,
@@ -134,45 +141,33 @@ struct NvmeCmd {
     /// and this field shall contain the status.
     /// If the command completed successfully then this contains the command specific status.
     result: u32,
+    phantom: PhantomData<&'a u8>,
 }
 
-impl Drop for NvmeCmd {
-    fn drop(&mut self) {
-        let _ = self.get_data();
-    }
-}
-
-impl NvmeCmd {
-    fn attach_data(&mut self, data: Box<[u8]>) -> anyhow::Result<()> {
+impl<'a> NvmeCmd<'a> {
+    fn attach_data<'b>(mut self, data: &'b [u8]) -> anyhow::Result<NvmeCmd<'b>> {
         ensure!(data.len() <= u32::MAX as usize, "data is too large");
-        ensure!(self.addr == 0, "Data already assigned");
-        let t = Box::leak(data);
-        // Exposes provenance
-        self.addr = t.as_ptr().addr() as u64;
-        self.data_len = t.len() as u32;
-        Ok(())
-    }
+        ensure!(data.len() & 3 == 0, "Data len must be a multiple of 4");
+        ensure!(
+            (&raw const data[0]).addr() & 3 == 0,
+            "Data must be aligned to 4"
+        );
 
-    fn get_data(&mut self) -> Option<Box<[u8]>> {
-        let addr = std::mem::take(&mut self.addr);
-        if addr == 0 {
-            return None;
-        }
-        let slice = unsafe {
-            std::slice::from_raw_parts_mut(
-                std::ptr::with_exposed_provenance_mut(addr as usize),
-                self.data_len as usize,
-            )
-        };
-        Some(unsafe { Box::from_raw(slice) })
+        self.addr = data.as_ptr().addr() as u64;
+        self.data_len = data.len() as u32;
+
+        // SAFETY: Self must have a lifetime of 'b
+        // The lifetime 'a is forgotten
+        Ok(unsafe { std::mem::transmute(self) })
     }
 }
 
-impl NvmeCmd {
+impl NvmeCmd<'static> {
+    /// Returns a command struct for an identify command. The caller should attach a 4K buffer
     fn identify(nsid: u32, cns: u8, cid: u16, cmd_specific_id: u16, cmd_set: CommandSet) -> Self {
         let cdw10 = cns as u32 | ((cid as u32) << 16);
         let cdw11 = cmd_specific_id as u32 | ((cmd_set as u32) << 24);
-        let mut this = Self {
+        Self {
             opcode: AdminCommand::Identify as u8,
             flags: 0,
             rsvd1: 0,
@@ -191,12 +186,8 @@ impl NvmeCmd {
             cdw15: 0,
             timeout_ms: DEFAULT_TIMEOUT,
             result: 0,
-        };
-
-        let Ok(()) = this.attach_data(vec![0u8; 0x1000].into_boxed_slice()) else {
-            unreachable!()
-        };
-        this
+            phantom: PhantomData,
+        }
     }
 
     fn key_value(nsid: u32, opcode: KvOpcode, key: Key) -> Self {
@@ -224,6 +215,7 @@ impl NvmeCmd {
             cdw15,
             timeout_ms: DEFAULT_TIMEOUT,
             result: 0,
+            phantom: PhantomData,
         }
     }
 
@@ -247,6 +239,7 @@ impl NvmeCmd {
             cdw15: 0,
             timeout_ms: 0,
             result: 0,
+            phantom: PhantomData,
         }
     }
 }
@@ -451,33 +444,33 @@ impl<'a> KeyValueNs<'a> {
     }
 
     pub fn store(&self, key: Key, data: Box<[u8]>) -> anyhow::Result<()> {
-        let mut cmd = NvmeCmd::key_value(self.ns_handle.nsid, KvOpcode::Store, key);
-        let _ = cmd.attach_data(data);
-        send_io_command(&self.ns_handle.ctl.file, &mut cmd)?;
-        Ok(())
+        let mut cmd = NvmeCmd::key_value(self.ns_handle.nsid, KvOpcode::Store, key)
+            .attach_data(&data)
+            .unwrap();
+        send_io_command(&self.ns_handle.ctl.file, &mut cmd)
     }
 
-    pub fn list_raw(&self, key: Key, out_buff: Box<[u8]>) -> anyhow::Result<Box<[u8]>> {
-        let mut cmd = NvmeCmd::key_value(self.ns_handle.nsid, KvOpcode::List, key);
+    pub fn list_raw(&self, key: Key, out_buff: &[u8]) -> anyhow::Result<()> {
+        let mut cmd =
+            NvmeCmd::key_value(self.ns_handle.nsid, KvOpcode::List, key).attach_data(out_buff)?;
         cmd.cdw10 = out_buff.len().try_into()?;
-        let _ = cmd.attach_data(out_buff)?;
-        send_io_command(&self.ns_handle.ctl.file, &mut cmd)?;
-        Ok(cmd.get_data().unwrap())
+        send_io_command(&self.ns_handle.ctl.file, &mut cmd)
     }
 
     pub fn list(&self, start_key: Key, buffer: Box<[u8]>) -> anyhow::Result<KeyList> {
-        let out = self.list_raw(start_key, buffer)?;
-        let kl = KeyList { data: out };
+        self.list_raw(start_key, &buffer)?;
+        let kl = KeyList { data: buffer };
         info!("Got key list with length {}", kl.len());
         Ok(kl)
     }
 
-    pub fn retrieve(&self, key: Key, out_buff: Box<[u8]>) -> anyhow::Result<(Box<[u8]>, u64)> {
-        let mut cmd = NvmeCmd::key_value(self.ns_handle.nsid, KvOpcode::Retrieve, key);
+    pub fn retrieve(&self, key: Key, out_buff: &[u8]) -> anyhow::Result<u64> {
+        let mut cmd = NvmeCmd::key_value(self.ns_handle.nsid, KvOpcode::Retrieve, key)
+            .attach_data(out_buff)?;
         cmd.cdw10 = out_buff.len().try_into()?;
-        let _ = cmd.attach_data(out_buff);
         send_io_command(&self.ns_handle.ctl.file, &mut cmd)?;
-        Ok((cmd.get_data().unwrap(), cmd.result as u64))
+
+        Ok(cmd.result as u64)
     }
 
     #[instrument(skip_all, fields(key = %key))]

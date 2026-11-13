@@ -501,17 +501,18 @@ impl KeyModal {
     fn new(ns: &KeyValueNs, key: Key) -> anyhow::Result<Self> {
         let data;
         info!("Attempting to determine value len");
-        match ns.retrieve(key, vec![].into_boxed_slice()) {
-            Ok((b, 0)) => {
+        match ns.retrieve(key, &[]) {
+            Ok(0) => {
                 info!("Value len is 0 bytes");
-                data = b
+                data = vec![]
             }
-            Ok((_, len)) => {
+            Ok(len) => {
                 info!("Value len is {len} bytes");
-                let (value, _) = ns
-                    .retrieve(key, vec![0; len as usize].into_boxed_slice()) // `len` is guaranteed to not be greater than u32::MAX
+                let b = vec![0; len as usize];
+                ns
+                    .retrieve(key, &b) // `len` is guaranteed to not be greater than u32::MAX
                     .map_err(|e| anyhow::format_err!("Failed to retrieve {key}: {e}"))?;
-                data = value;
+                data = b;
             }
             Err(e) => {
                 error!("Failed");
@@ -542,7 +543,7 @@ impl KeyModal {
         };
         Ok(Self {
             key,
-            key_data_raw: data,
+            key_data_raw: data.into_boxed_slice(),
             display_string: display_str,
             action: None,
             exist: None,
