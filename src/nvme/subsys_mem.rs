@@ -9,7 +9,7 @@ pub struct MemNsHandle<'a> {
 impl MemNsHandle<'_> {
     pub fn read(&self, pos: u64, buf: &[u8]) -> anyhow::Result<()> {
         ensure!(
-            (pos as usize | buf.len() | (&raw const buf[0]).addr()) & 0b11 != 0,
+            (pos as usize | buf.len() | (&raw const buf[0]).addr()) & 0b11 == 0,
             "data must be aligned to 4"
         );
 
@@ -28,7 +28,7 @@ impl MemNsHandle<'_> {
 
     pub fn write(&self, pos: u64, buf: &[u8]) -> anyhow::Result<()> {
         ensure!(
-            (pos as usize | buf.len()) & 0b11 != 0,
+            (pos as usize | buf.len()) & 0b11 == 0,
             "data must be aligned to 4"
         );
 
@@ -47,7 +47,7 @@ impl MemNsHandle<'_> {
     }
 
     pub fn fill(&self, pos: u64, len: u32) -> anyhow::Result<()> {
-        ensure!((pos as u32 | len) & 0b11 != 0, "data must be aligned to 4");
+        ensure!((pos as u32 | len) & 0b11 == 0, "data must be aligned to 4");
 
         let mut cmd = super::NvmeCmd::mem_at(self.ns_handle.nsid, SlmOpcode::Fill, pos, len);
         super::send_io_command(&self.ns_handle.ctl.file, &mut cmd)?;
@@ -63,7 +63,7 @@ impl MemNsHandle<'_> {
                 .unwrap();
         super::send_admin_command(&self.ns_handle.ctl.file, &mut cmd)?;
 
-        Ok(u64::from_be_bytes(buf[0..8].try_into().unwrap()))
+        Ok(u64::from_le_bytes(buf[0..8].try_into().unwrap()))
     }
 }
 
