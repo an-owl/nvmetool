@@ -421,6 +421,7 @@ impl<'a> NsHandle<'a> {
     pub fn into_cmd_set_handle(self) -> Result<CommandSetHandle<'a>, Self> {
         match self.command_set {
             CommandSet::KeyValue => Ok(CommandSetHandle::KeyValue(KeyValueNs { ns_handle: self })),
+            CommandSet::SubsystemMemory => Ok(CommandSetHandle::SubsysLocalMemory(self.into())),
             _ => Err(self),
         }
     }
