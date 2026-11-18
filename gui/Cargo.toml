@@ -8,7 +8,12 @@ anyhow = "1.0.104"
 eframe = "0.37.0"
 egui = "0.37.0"
 egui_extras = "0.37.0"
+hxy-core = { git = "https://github.com/landaire/hxy" }
+hxy-editor = { git = "https://github.com/landaire/hxy" }
+hxy-view = { git = "https://github.com/landaire/hxy" }
+
 nvmetool = { path = ".." }
 rfd = "0.17.2"
+suture = "0.3.0"
 tracing = "0.1.44"
 tracing-subscriber = "0.3.23"

@@ -1,16 +1,21 @@
+use anyhow::anyhow;
 use eframe::Frame;
 use egui::menu::{MenuButton, MenuConfig};
 use egui::{PopupCloseBehavior, RichText, ScrollArea, Sense, TextEdit, TextStyle, Ui, WidgetText};
 use egui_extras::Column;
+use hxy_core::{ByteLen, ByteRange, HexSource};
+use hxy_view::{EditMode, HexEditorExt};
+use nvmetool::nvme::subsys_mem::{MemNsHandle, MemOwnedIo};
 use nvmetool::nvme::{CommandSetHandle, Key, KeyValueNs, NvmeController};
 use std::collections::{BTreeSet, HashMap};
-use std::fmt::Write as _;
+use std::error::Error;
+use std::fmt::{Debug, Display, Formatter, Write as _};
 use std::fs;
-use std::io::Write as _;
+use std::io::{ErrorKind, Write as _};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tracing::{error, info, instrument, warn};
+use tracing::{debug, error, info, instrument, warn};
 
 fn main() {
     setup_logging().unwrap();
@@ -45,11 +50,16 @@ impl WindowState {
         }
     }
 
+    #[instrument(skip_all)]
     fn draw_main_dialog(&mut self, ui: &mut Ui) {
         match self.ctl {
             None => self.show_ctl(ui),
             Some(_) => {
+                let p_height = ui.available_height();
+
                 ui.horizontal(|ui| {
+                    ui.set_height(p_height);
+
                     ui.vertical(|ui| {
                         self.draw_ns_table(ui);
                     });
@@ -119,7 +129,7 @@ impl WindowState {
 
                     row.col(|ui| {
                         match csi {
-                            1 => ui.label(format!("{ns}")),
+                            1 | 3 | 4 => ui.label(format!("{ns}")),
                             _ => ui.label(WidgetText::RichText(Arc::new(
                                 RichText::new(format!("{ns}")).strikethrough(),
                             ))),
@@ -162,11 +172,25 @@ impl WindowState {
 
                 window_state.draw(cache, kvns, ui);
             }
+            NamespaceWindow::Slm(ref mut window_state) => {
+                let Some(ref ctl) = self.ctl else {
+                    unreachable!()
+                };
+                let Some(Ok(CommandSetHandle::SubsysLocalMemory(_))) = ctl
+                    .ns_handle(window_state.nsid)
+                    .map(|ns_handle| ns_handle.into_cmd_set_handle())
+                else {
+                    unreachable!()
+                };
+                window_state.draw(ui)
+            }
         }
     }
 
     /// Upon changing the target NS, this fn must be called to update the namespace window.
+    #[instrument(skip_all)]
     fn update_ns_window(&mut self) {
+        info!("Updating NS window");
         let Some(ns) = self.selected_namespace else {
             self.ns_window = NamespaceWindow::None;
             return;
@@ -207,6 +231,27 @@ impl WindowState {
 
                 self.ns_window = NamespaceWindow::Kv(KvKeyListWindow::new(ns));
             }
+            3 => {
+                let Some(ns_handle) = ctl.ns_handle(ns) else {
+                    return;
+                };
+
+                let Ok(CommandSetHandle::SubsysLocalMemory(handle)) =
+                    ns_handle.into_cmd_set_handle()
+                else {
+                    unreachable!()
+                };
+
+                match SlmWindow::new(&handle, ns) {
+                    Ok(w) => self.ns_window = NamespaceWindow::Slm(w),
+                    Err(e) => {
+                        error!("Failed to get Slm window {e}");
+                        return;
+                    }
+                };
+                info!("Updated namespace window");
+            }
+
             _ => {}
         };
     }
@@ -215,18 +260,27 @@ impl WindowState {
 enum NamespaceWindow {
     None,
     Kv(KvKeyListWindow),
+    Slm(SlmWindow),
 }
 
 impl NamespaceWindow {
     fn is_ns(&self, ns: u32) -> bool {
         match self {
             NamespaceWindow::Kv(KvKeyListWindow { nsid, .. }) if *nsid == ns => true,
+            NamespaceWindow::Slm(SlmWindow { nsid, .. }) => {
+                if *nsid == ns {
+                    true
+                } else {
+                    false
+                }
+            }
             _ => false,
         }
     }
 }
 
 impl eframe::App for WindowState {
+    #[instrument(skip_all)]
     fn ui(&mut self, ui: &mut Ui, _frame: &mut Frame) {
         egui::CentralPanel::default().show(ui, |ui| {
             ui.vertical(|ui| {
@@ -601,4 +655,246 @@ fn setup_logging() -> anyhow::Result<()> {
         .with_target(false)
         .init();
     Ok(())
+}
+
+struct SlmWindow {
+    nsid: u32,
+
+    source: ArcSlmHex,
+    view: hxy_view::HexEditor,
+}
+
+impl SlmWindow {
+    #[instrument(skip(ns))]
+    fn new(ns: &MemNsHandle, nsid: u32) -> anyhow::Result<Self> {
+        info!("Initializing slm window");
+        let source = Arc::new(SlmHex(ns.try_get_io()?));
+        let mut this = SlmWindow {
+            nsid,
+
+            view: hxy_view::HexEditor::new(source.clone()),
+            source: ArcSlmHex(source),
+        };
+        this.view.set_edit_mode(EditMode::Mutable);
+
+        Ok(this)
+    }
+
+    #[instrument(skip_all)]
+    fn draw(&mut self, ui: &mut Ui) {
+        self.handle_input(ui.ctx());
+
+        self.view.view().show(ui);
+    }
+
+    fn handle_input(&mut self, ctx: &egui::Context) {
+        if ctx.egui_wants_keyboard_input() {
+            return;
+        }
+        let mut filter = self.view.input_filter();
+        ctx.input_mut(|i| {
+            i.events.retain(|event| {
+                let translated = match event {
+                    egui::Event::Key {
+                        key,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } => translate_key(*key).map(|k| hxy_view::InputEvent::Key {
+                        key: k,
+                        modifiers: translate_modifiers(*modifiers),
+                    }),
+                    egui::Event::Text(s) => Some(hxy_view::InputEvent::Text(s.clone())),
+                    _ => None,
+                };
+                match translated {
+                    Some(ev) => filter.feed(&ev) == hxy_editor::Disposition::Consumed,
+                    None => true,
+                }
+            });
+        });
+        for effect in self.view.apply_input(filter.finish()) {
+            match effect {
+                hxy_editor::Effect::CopyText(text) => ctx.copy_text(text),
+            }
+        }
+    }
+}
+
+impl Drop for SlmWindow {
+    fn drop(&mut self) {
+        let patch = self.view.patch().read().unwrap();
+        patch.apply_to(&mut self.source).unwrap();
+    }
+}
+
+fn translate_modifiers(m: egui::Modifiers) -> hxy_view::Modifiers {
+    hxy_view::Modifiers {
+        shift: m.shift,
+        command: m.command,
+        alt: m.alt,
+    }
+}
+
+fn translate_key(key: egui::Key) -> Option<hxy_view::Key> {
+    use egui::Key as K;
+    use hxy_view::Key;
+    Some(match key {
+        K::ArrowLeft => Key::ArrowLeft,
+        K::ArrowRight => Key::ArrowRight,
+        K::ArrowUp => Key::ArrowUp,
+        K::ArrowDown => Key::ArrowDown,
+        K::Escape => Key::Escape,
+        K::Tab => Key::Tab,
+        K::Backspace => Key::Backspace,
+        K::Num0 => Key::Digit(0),
+        K::Num1 => Key::Digit(1),
+        K::Num2 => Key::Digit(2),
+        K::Num3 => Key::Digit(3),
+        K::Num4 => Key::Digit(4),
+        K::Num5 => Key::Digit(5),
+        K::Num6 => Key::Digit(6),
+        K::Num7 => Key::Digit(7),
+        K::Num8 => Key::Digit(8),
+        K::Num9 => Key::Digit(9),
+        K::A => Key::Letter('a'),
+        K::B => Key::Letter('b'),
+        K::C => Key::Letter('c'),
+        K::D => Key::Letter('d'),
+        K::E => Key::Letter('e'),
+        K::F => Key::Letter('f'),
+        K::G => Key::Letter('g'),
+        K::H => Key::Letter('h'),
+        K::I => Key::Letter('i'),
+        K::J => Key::Letter('j'),
+        K::K => Key::Letter('k'),
+        K::L => Key::Letter('l'),
+        K::M => Key::Letter('m'),
+        K::N => Key::Letter('n'),
+        K::O => Key::Letter('o'),
+        K::P => Key::Letter('p'),
+        K::Q => Key::Letter('q'),
+        K::R => Key::Letter('r'),
+        K::S => Key::Letter('s'),
+        K::T => Key::Letter('t'),
+        K::U => Key::Letter('u'),
+        K::V => Key::Letter('v'),
+        K::W => Key::Letter('w'),
+        K::X => Key::Letter('x'),
+        K::Y => Key::Letter('y'),
+        K::Z => Key::Letter('z'),
+        _ => return None,
+    })
+}
+
+struct SlmHex(MemOwnedIo);
+
+impl HexSource for SlmHex {
+    fn len(&self) -> ByteLen {
+        ByteLen::new(self.0.len())
+    }
+
+    #[instrument(skip(self))]
+    fn read(&self, range: ByteRange) -> hxy_core::Result<Vec<u8>> {
+        let offset = range.as_u64_range().start;
+        let Ok(len): Result<u32, _> = range.len().0.try_into() else {
+            return Err(hxy_core::Error::InvalidRange {
+                start: range.end(),
+                end: range.end(),
+            });
+        };
+
+        // aligns down to 4
+        let preamble_start = offset
+            // 3 to deliberately misalign an aligned value. So we *always* get aligned up
+            .overflowing_sub(3)
+            .0
+            .checked_next_multiple_of(4)
+            .unwrap_or(0); // On overflow the result is always 0
+        let preamble_len = (offset - preamble_start) as u32;
+        // Align op size to 4
+        let aligned_len = (preamble_len + len).next_multiple_of(4);
+
+        info!(
+            "Realigned op to {preamble_start:#x}..{:#x}",
+            aligned_len as u64 + preamble_start
+        );
+
+        let mut out_buff = vec![0; aligned_len as usize];
+
+        match self.0.read(preamble_start, &mut out_buff) {
+            Ok(()) if (offset | len as u64) & 3 == 0 => Ok(out_buff),
+            Ok(()) => {
+                out_buff.drain(..preamble_len as usize);
+                assert!(out_buff.len() >= len as usize);
+                out_buff.resize(len as usize, 0);
+                Ok(out_buff)
+            }
+            Err(e) => {
+                error!("{e}");
+                Err(hxy_core::Error::Io {
+                    range,
+                    source: std::io::Error::new(ErrorKind::InvalidData, e),
+                })
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+struct ArcSlmHex(Arc<SlmHex>);
+
+impl suture::target::PatchTarget for ArcSlmHex {
+    type Error = PatchError;
+
+    #[instrument(skip(self, new_bytes), fields(new_len = new_bytes.len()))]
+    fn splice_at(
+        &mut self,
+        offset: u64,
+        old_len: u64,
+        new_bytes: &[u8],
+    ) -> Result<(), Self::Error> {
+        if old_len != new_bytes.len() as u64 {
+            error!("Attempted to modify len");
+            return Err(anyhow!("Attempted to modify len").into());
+        }
+        if new_bytes.len() > u32::MAX as usize {
+            error!("Operation too large")
+        }
+
+        // aligns down to 4
+        let preamble_start = offset
+            .overflowing_sub(3)
+            .0
+            .checked_next_multiple_of(4)
+            .unwrap_or(0); // On overflow the result is always 0
+        let preamble_len = (offset - preamble_start) as u32;
+        // Align op size to 4
+        let aligned_len = (preamble_len + new_bytes.len() as u32).next_multiple_of(4);
+
+        let mut buff = vec![0; aligned_len as usize];
+        self.0.0.read(preamble_start, &mut buff)?;
+
+        buff[preamble_len as usize..preamble_len as usize + new_bytes.len()]
+            .copy_from_slice(new_bytes);
+        self.0.0.write(preamble_start, &mut buff)?;
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+struct PatchError(anyhow::Error);
+
+impl Display for PatchError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl Error for PatchError {}
+
+impl From<anyhow::Error> for PatchError {
+    fn from(e: anyhow::Error) -> Self {
+        Self(e)
+    }
 }
