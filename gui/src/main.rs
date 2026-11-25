@@ -1,12 +1,16 @@
-use anyhow::anyhow;
+use anyhow::{anyhow, bail};
 use eframe::Frame;
 use egui::menu::{MenuButton, MenuConfig};
-use egui::{PopupCloseBehavior, RichText, ScrollArea, Sense, TextEdit, TextStyle, Ui, WidgetText};
+use egui::{
+    DragValue, Modal, PopupCloseBehavior, RichText, ScrollArea, Sense, TextEdit, TextStyle, Ui,
+    WidgetText,
+};
 use egui_extras::Column;
 use hxy_core::{ByteLen, ByteRange, HexSource};
 use hxy_view::{EditMode, HexEditorExt};
+use nvmetool::nvme::compute::MemRange;
 use nvmetool::nvme::subsys_mem::{MemNsHandle, MemOwnedIo};
-use nvmetool::nvme::{CommandSetHandle, Key, KeyValueNs, NvmeController};
+use nvmetool::nvme::{CommandSetHandle, Key, KeyValueNs, NsHandle, NvmeController};
 use std::collections::{BTreeSet, HashMap};
 use std::error::Error;
 use std::fmt::{Debug, Display, Formatter, Write as _};
@@ -15,7 +19,7 @@ use std::io::{ErrorKind, Write as _};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tracing::{debug, error, info, instrument, warn};
+use tracing::{error, info, instrument, warn};
 
 fn main() {
     setup_logging().unwrap();
@@ -184,13 +188,14 @@ impl WindowState {
                 };
                 window_state.draw(ui)
             }
+            NamespaceWindow::Compute(ref mut window_state) => window_state.draw(ui),
         }
     }
 
     /// Upon changing the target NS, this fn must be called to update the namespace window.
     #[instrument(skip_all)]
     fn update_ns_window(&mut self) {
-        info!("Updating NS window");
+        info!(selected = self.selected_namespace, "Updating NS window");
         let Some(ns) = self.selected_namespace else {
             self.ns_window = NamespaceWindow::None;
             return;
@@ -251,6 +256,17 @@ impl WindowState {
                 };
                 info!("Updated namespace window");
             }
+            4 => {
+                let Some(ns_handle) = ctl.ns_handle(ns) else {
+                    return;
+                };
+                match ComputeNsWindow::new(ns_handle) {
+                    Ok(w) => self.ns_window = NamespaceWindow::Compute(w),
+                    Err(e) => {
+                        error!("Failed to construct compute window {e}");
+                    }
+                }
+            }
 
             _ => {}
         };
@@ -261,20 +277,16 @@ enum NamespaceWindow {
     None,
     Kv(KvKeyListWindow),
     Slm(SlmWindow),
+    Compute(ComputeNsWindow),
 }
 
 impl NamespaceWindow {
     fn is_ns(&self, ns: u32) -> bool {
         match self {
-            NamespaceWindow::Kv(KvKeyListWindow { nsid, .. }) if *nsid == ns => true,
-            NamespaceWindow::Slm(SlmWindow { nsid, .. }) => {
-                if *nsid == ns {
-                    true
-                } else {
-                    false
-                }
-            }
-            _ => false,
+            NamespaceWindow::Kv(KvKeyListWindow { nsid, .. }) => *nsid == ns,
+            NamespaceWindow::Slm(SlmWindow { nsid, .. }) => *nsid == ns,
+            NamespaceWindow::Compute(ComputeNsWindow { nsid, .. }) => *nsid == ns,
+            NamespaceWindow::None => false,
         }
     }
 }
@@ -336,8 +348,7 @@ impl KvKeyListWindow {
         });
 
         if let Some(modal) = &mut self.key_modal {
-            egui::modal::Modal::new(egui::Id::unique("Key modal"))
-                .show(ui.ctx(), |ui| modal.draw(ui));
+            Modal::new(egui::Id::unique("Key modal")).show(ui.ctx(), |ui| modal.draw(ui));
 
             match modal.action.take() {
                 Some(KeyModalAction::Exist) => match ns.exist(modal.key) {
@@ -570,7 +581,7 @@ impl KeyModal {
             }
             Err(e) => {
                 error!("Failed");
-                anyhow::bail!("Failed to retrieve key {key}: {e}");
+                bail!("Failed to retrieve key {key}: {e}");
             }
         }
 
@@ -897,4 +908,176 @@ impl From<anyhow::Error> for PatchError {
     fn from(e: anyhow::Error) -> Self {
         Self(e)
     }
+}
+
+struct ComputeNsWindow {
+    ns_handle: nvmetool::nvme::compute::OwnedComputeNsHandle,
+    nsid: u32,
+
+    target_pnid: u16,
+    memory_range_string: String,
+
+    cparm1_text: String,
+    cparm2_text: String,
+
+    rc_modal_text: Option<String>,
+}
+
+#[derive(Debug, PartialEq, Copy, Clone)]
+enum ProgramDataType {
+    None,
+    File,
+    String,
+}
+
+impl ComputeNsWindow {
+    fn new(ns_handle: NsHandle) -> anyhow::Result<Self> {
+        let nsid = ns_handle.nsid();
+        let Ok(CommandSetHandle::Compute(handle)) = ns_handle.into_cmd_set_handle() else {
+            bail!("Invalid command set type: Expected Compute")
+        };
+
+        let owned = handle.try_get_owned()?;
+        Ok(Self {
+            ns_handle: owned,
+            nsid,
+            target_pnid: 0,
+            memory_range_string: String::new(),
+            cparm1_text: String::new(),
+            cparm2_text: String::new(),
+            rc_modal_text: None,
+        })
+    }
+
+    #[instrument(skip_all)]
+    fn draw(&mut self, ui: &mut Ui) {
+        ui.vertical(|ui| {
+            ui.horizontal(|ui| {
+                ui.label("program ID");
+                ui.add(DragValue::new(&mut self.target_pnid));
+            });
+
+            ui.horizontal(|ui| {
+                ui.label("Memory range");
+                ui.add(
+                    TextEdit::singleline(&mut self.memory_range_string)
+                        .hint_text("4->0..+4096, 6->4096..+0x1000"),
+                );
+            });
+
+            ui.horizontal(|ui| {
+                ui.label("CPARM");
+                ui.add(
+                    TextEdit::singleline(&mut self.cparm1_text)
+                        .desired_width(100.0)
+                        .hint_text("CPARM1"),
+                );
+                ui.add(
+                    TextEdit::singleline(&mut self.cparm2_text)
+                        .desired_width(100.0)
+                        .hint_text("CPARM1"),
+                );
+            });
+
+            if ui.button("Execute").clicked() {
+                // The function handles errors itself.
+                match self.execute_program() {
+                    Ok(()) => {}
+                    Err(e) => self.set_error(e),
+                }
+            }
+            ui.separator();
+
+            ui.horizontal(|ui| {
+                if ui.button("Activate").clicked() {
+                    if let Err(e) = self.activate_program(true) {
+                        error!("Failed to activate program: {}", e);
+                        self.set_error(e);
+                    };
+                };
+                if ui.button("Deactivate").clicked() {
+                    if let Err(e) = self.activate_program(false) {
+                        error!("Failed to deactivate program: {}", e);
+                        self.set_error(e);
+                    };
+                };
+            });
+
+            if let Some(ref error) = self.rc_modal_text {
+                if Modal::new(egui::Id::unique("Command status"))
+                    .show(ui, |ui| ui.label(error))
+                    .should_close()
+                {
+                    self.rc_modal_text = None;
+                };
+            }
+        });
+    }
+
+    fn set_error(&mut self, err: impl Display) {
+        error!("{err}");
+        self.rc_modal_text = Some(err.to_string());
+    }
+
+    fn activate_program(&mut self, active: bool) -> Result<(), anyhow::Error> {
+        self.ns_handle.activate_program(self.target_pnid, active)
+    }
+
+    #[instrument(skip_all)]
+    fn execute_program(&mut self) -> anyhow::Result<()> {
+        let range = match self.parse_mem_range() {
+            Ok(mem_range) => mem_range,
+            Err((e, pos)) => bail!("{e} in range argument {pos}"),
+        };
+
+        let cparm1 = from_auto_radx(&self.cparm1_text)?;
+        let cparm2 = from_auto_radx(&self.cparm2_text)?;
+
+        info!("CPARM {cparm1:#x} {cparm2:#x}");
+
+        let s = match self
+            .ns_handle
+            .execute_command(self.target_pnid, &range, [cparm1, cparm2])
+        {
+            Ok(rc) => format!("Process completed with code: {rc}"),
+            Err(e) => format!("Failed to execute command: {e}"),
+        };
+
+        self.rc_modal_text = Some(s);
+        Ok(())
+    }
+
+    fn parse_mem_range(&self) -> Result<Vec<MemRange>, (anyhow::Error, usize)> {
+        let mut v = vec![];
+
+        for (i, arg) in self.memory_range_string.split(',').enumerate() {
+            v.push(MemRange::from_str(arg).map_err(|e| (e, i))?);
+        }
+
+        Ok(v)
+    }
+}
+
+fn from_auto_radx(s: &str) -> anyhow::Result<u64, std::num::ParseIntError> {
+    let (radx, prefix_len) = match s.len() {
+        0 => return Ok(0),
+        1..2 => (10, 0),
+        2.. => {
+            let Ok(prefix): Result<[u8; 2], _> = s.as_bytes()[0..2].try_into() else {
+                unreachable!()
+            };
+            let prefix = [prefix[0] as char, prefix[1] as char];
+
+            match prefix {
+                ['0', 'o'] => (8, 2),
+                ['0', 'd'] => (10, 2),
+                ['0', 'b'] => (2, 2),
+                ['0', 'x'] => (16, 2),
+                ['0', _] => (8, 1),
+                _ => (10, 0),
+            }
+        }
+    };
+
+    u64::from_str_radix(s.split_at(prefix_len).1, radx)
 }
