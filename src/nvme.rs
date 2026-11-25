@@ -13,6 +13,7 @@ const NVME_ADMIN_CMD: u8 = 0x41;
 const NVME_IO_CMD: usize = 0x43;
 const DEFAULT_TIMEOUT: u32 = 500;
 
+pub mod compute;
 pub mod subsys_mem;
 
 pub struct NvmeController {
@@ -29,6 +30,7 @@ impl NvmeController {
         })
     }
 
+    #[instrument(skip(self))]
     pub fn ns_fetch(&mut self) -> anyhow::Result<()> {
         let mut last = 0;
         'main: loop {
@@ -148,13 +150,15 @@ impl<'a> NvmeCmd<'a> {
     fn attach_data<'b>(mut self, data: &'b [u8]) -> anyhow::Result<NvmeCmd<'b>> {
         ensure!(data.len() <= u32::MAX as usize, "data is too large");
         ensure!(data.len() & 3 == 0, "Data len must be a multiple of 4");
-        ensure!(
-            (&raw const data[0]).addr() & 3 == 0,
-            "Data must be aligned to 4"
-        );
 
-        self.addr = data.as_ptr().addr() as u64;
-        self.data_len = data.len() as u32;
+        if data.len() > 0 {
+            ensure!(data.as_ptr().addr() & 3 == 0, "Data must be aligned to 4");
+            self.addr = data.as_ptr().addr() as u64;
+            self.data_len = data.len() as u32;
+        } else {
+            self.addr = 0;
+            self.data_len = 0;
+        }
 
         // SAFETY: Self must have a lifetime of 'b
         // The lifetime 'a is forgotten
@@ -251,6 +255,8 @@ fn send_io_command(file: &File, cmd: &mut NvmeCmd) -> anyhow::Result<()> {
     let status = unsafe { nvme_io_cmd(file.as_raw_fd(), cmd)? };
 
     if status != 0 {
+        warn!("Command raw status: {:#x}", status);
+
         // SAFETY: This is safe
         let errno = unsafe { libnvme_sys::nvme_status_to_errno(status, false) };
         Err(nix::errno::Errno::from_raw(errno as i32))?
@@ -263,6 +269,8 @@ fn send_admin_command(file: &File, cmd: &mut NvmeCmd) -> anyhow::Result<()> {
     let status = unsafe { nvme_admin_cmd(file.as_raw_fd(), cmd)? };
 
     if status != 0 {
+        warn!("Command raw status: {:#x}", status);
+
         // SAFETY: This is safe
         let errno = unsafe { libnvme_sys::nvme_status_to_errno(status, false) };
         Err(nix::errno::Errno::from_raw(errno as i32))?
@@ -422,14 +430,20 @@ impl<'a> NsHandle<'a> {
         match self.command_set {
             CommandSet::KeyValue => Ok(CommandSetHandle::KeyValue(KeyValueNs { ns_handle: self })),
             CommandSet::SubsystemMemory => Ok(CommandSetHandle::SubsysLocalMemory(self.into())),
+            CommandSet::ComputationalPrograms => Ok(CommandSetHandle::Compute(self.into())),
             _ => Err(self),
         }
+    }
+
+    pub fn nsid(&self) -> u32 {
+        self.nsid
     }
 }
 
 pub enum CommandSetHandle<'a> {
     KeyValue(KeyValueNs<'a>),
     SubsysLocalMemory(subsys_mem::MemNsHandle<'a>),
+    Compute(compute::ComputeNsHandle<'a>),
 }
 
 pub struct KeyValueNs<'a> {
