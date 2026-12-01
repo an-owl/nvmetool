@@ -923,13 +923,6 @@ struct ComputeNsWindow {
     rc_modal_text: Option<String>,
 }
 
-#[derive(Debug, PartialEq, Copy, Clone)]
-enum ProgramDataType {
-    None,
-    File,
-    String,
-}
-
 impl ComputeNsWindow {
     fn new(ns_handle: NsHandle) -> anyhow::Result<Self> {
         let nsid = ns_handle.nsid();
