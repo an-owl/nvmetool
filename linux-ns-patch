@@ -1,0 +1,23 @@
+diff --git a/drivers/nvme/host/ioctl.c b/drivers/nvme/host/ioctl.c
+index 664216eece4a..4268fe9a1235 100644
+--- a/drivers/nvme/host/ioctl.c
++++ b/drivers/nvme/host/ioctl.c
+@@ -269,7 +269,7 @@ static bool nvme_validate_passthru_nsid(struct nvme_ctrl *ctrl,
+ {
+ 	if (ns && nsid != ns->head->ns_id) {
+ 		dev_err(ctrl->device,
+-			"%s: nsid (%u) in cmd does not match nsid (%u) of namespace\n",
++			"%s: nsid (%u) in cmd does not match nsid (%u) of namespace: Ignoring\n",
+ 			current->comm, nsid, ns->head->ns_id);
+ 		return false;
+ 	}
+@@ -291,8 +291,7 @@ static int nvme_user_cmd(struct nvme_ctrl *ctrl, struct nvme_ns *ns,
+ 		return -EFAULT;
+ 	if (cmd.flags)
+ 		return -EINVAL;
+-	if (!nvme_validate_passthru_nsid(ctrl, ns, cmd.nsid))
+-		return -EINVAL;
++	nvme_validate_passthru_nsid(ctrl, ns, cmd.nsid);
+ 
+ 	memset(&c, 0, sizeof(c));
+ 	c.common.opcode = cmd.opcode;
