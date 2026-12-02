@@ -2,6 +2,7 @@
 name = "nvmetool-gui"
 version = "0.1.0"
 edition = "2024"
+license = "GPL-2"
 
 [dependencies]
 anyhow = "1.0.104"
