@@ -8,7 +8,7 @@ pub struct MemNsHandle<'a> {
 }
 
 impl MemNsHandle<'_> {
-    pub fn read(&self, pos: u64, buf: &[u8]) -> anyhow::Result<()> {
+    pub fn read(&self, pos: u64, buf: &mut [u8]) -> anyhow::Result<()> {
         ensure!(
             (pos as usize | buf.len() | (&raw const buf[0]).addr()) & 0b11 == 0,
             "data must be aligned to 4"

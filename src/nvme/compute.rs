@@ -186,6 +186,18 @@ impl MemRange {
     fn as_bytes(&self) -> &[u8; size_of::<Self>()] {
         unsafe { mem::transmute(self) }
     }
+
+    pub fn offset(&self) -> u64 {
+        self.offset
+    }
+
+    pub fn size(&self) -> u32 {
+        self.len
+    }
+
+    pub fn namespace(&self) -> u32 {
+        self.nsid
+    }
 }
 
 fn from_auto_radx(s: &str) -> anyhow::Result<u64, std::num::ParseIntError> {
