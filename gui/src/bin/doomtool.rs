@@ -423,14 +423,8 @@ mod controls {
     use egui::Key;
 
     pub(super) fn key_into_ctl(key: Key) -> Option<u8> {
-        let Some(a) = key.name().chars().next() else {
-            unreachable!()
-        };
-        if ASCII_RANGE.contains(&(a as u8)) {
-            return Some(a.to_ascii_lowercase() as u8);
-        }
-
         match key {
+            Key::Space => Some(KEY_SPACE),
             Key::ArrowRight => Some(KEY_RIGHTARROW),
             Key::ArrowLeft => Some(KEY_LEFTARROW),
             Key::ArrowUp => Some(KEY_UPARROW),
@@ -455,13 +449,24 @@ mod controls {
             Key::Minus => Some(KEY_MINUS),
             Key::Pause => Some(KEY_PAUSE),
             Key::ShiftRight => Some(KEY_RSHIFT),
-            Key::ControlRight => Some(KEY_RCTRL),
+            Key::ControlRight | Key::ControlLeft => Some(KEY_RCTRL),
             Key::AltRight | Key::AltLeft => Some(KEY_RALT),
-            _ => None,
+            k => {
+                if k.name().len() == 1 {
+                    let Some(a) = k.name().chars().next() else {
+                        unreachable!()
+                    };
+                    if ASCII_RANGE.contains(&(a as u8)) {
+                        return Some(a.to_ascii_lowercase() as u8);
+                    }
+                }
+                None
+            }
         }
     }
 
     const ASCII_RANGE: std::ops::Range<u8> = b' '..b'~';
+    const KEY_SPACE: u8 = 0x20;
     const KEY_RIGHTARROW: u8 = 0xae;
     const KEY_LEFTARROW: u8 = 0xac;
     const KEY_UPARROW: u8 = 0xad;
@@ -488,5 +493,4 @@ mod controls {
     const KEY_RSHIFT: u8 = 0x80 + 0x36;
     const KEY_RCTRL: u8 = 0x80 + 0x1d;
     const KEY_RALT: u8 = 0x80 + 0x38;
-    const KEY_LALT: u8 = KEY_RALT;
 }
