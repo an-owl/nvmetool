@@ -314,10 +314,13 @@ impl MainWindow {
             let _entered = span.enter();
             let mut control_buffer = vec![0u8; 32];
 
+            let span = span!(Level::INFO, "Input thread mainloop");
+            let _entered = span.enter();
             if let Some(ns) = ctl.ns_handle(ns) {
                 if let Ok(CommandSetHandle::SubsysLocalMemory(ns)) = ns.into_cmd_set_handle() {
                     let span = span!(Level::INFO, "Input thread mainloop");
                     let _entered = span.enter();
+
                     loop {
                         let Ok((key, state)) = rx.recv() else {
                             warn!("Control RX queue closed");
@@ -328,6 +331,8 @@ impl MainWindow {
 
                         let key_index = key / 8;
                         let bit = key % 8;
+
+                        debug!("byte {key_index} bit {bit}");
 
                         if state {
                             control_buffer[key_index as usize] |= 1 << bit
@@ -345,8 +350,8 @@ impl MainWindow {
                             break;
                         };
 
-                        match ns.write(offset, &mut control_buffer) {
-                            Ok(()) => {}
+                        match ns.write(0, &mut control_buffer) {
+                            Ok(_) => {}
                             Err(e) => {
                                 error!("Failed to write control buffer: {e}");
                                 break;
@@ -376,6 +381,11 @@ impl Shared {
             palette: Box::new([PixelFormat::default(); 256]),
             raw_frame: vec![0; DOOM_RESOLUTION[0] * DOOM_RESOLUTION[1]],
         }
+    }
+
+    fn update_from_frame(&mut self, frame: &[u8]) {
+        PixelFormat::write_bytes(&mut *self.palette, &frame[..PALETTE_LEN]);
+        self.raw_frame.copy_from_slice(&frame[PALETTE_LEN..]);
     }
 
     /// Renders a new [ColorImage] from the raw framebuffer.
