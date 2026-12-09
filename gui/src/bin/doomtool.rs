@@ -2,12 +2,13 @@ use crate::controls::key_into_ctl;
 use anyhow::{anyhow, bail};
 use eframe::Frame;
 use egui::load::SizedTexture;
-use egui::{ColorImage, DragValue, Event, Id, Modal, TextureHandle, TextureOptions, Ui};
+use egui::{ColorImage, DragValue, Event, Id, ImageData, Modal, TextureHandle, TextureOptions, Ui};
 use nvmetool::nvme::CommandSetHandle;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::thread::JoinHandle;
+use std::thread::{JoinHandle, sleep};
+use std::time::{Duration, Instant};
 use tracing::{Level, debug, error, info, instrument, span, trace, warn};
 
 const DOOM_RESOLUTION: [usize; 2] = [320, 200];
@@ -250,20 +251,14 @@ impl MainWindow {
         let ns = self.namespace;
         let offset = self.mem_offset;
         let term = self.halt.clone();
-        let shared = self.frame_info.clone();
+        let mut shared = Shared::new();
+        let mut texture = self.texture.clone();
         let ctx = self.ctx.clone();
 
         let j = thread::spawn(move || {
-            // This is unsafe, but accounted for. It will only cause screen tearing
-            let frame_len = shared.raw_frame.len();
-            let frame = (&raw const shared.raw_frame[0]).cast_mut();
-            let frame = unsafe { std::slice::from_raw_parts_mut(frame, frame_len) };
-            let palette_len = shared.palette.len();
-            let palette = (&raw const shared.palette[0]).cast_mut();
-            let palette = unsafe { std::slice::from_raw_parts_mut(palette, palette_len) };
-
             // This reflects the size of the target memory buffer
-            let mut fetch_buffer = vec![0u8; RESOLUTION_PIX_COUNT + (u8::MAX as usize) * 3];
+            let mut fetch_buffer = vec![0u8; PALETTE_LEN + RESOLUTION_PIX_COUNT];
+            let mut rgba = vec![];
 
             let span = span!(Level::INFO, "Fetch frame");
             let _entered = span.enter();
@@ -273,18 +268,30 @@ impl MainWindow {
                     break;
                 }
 
+                let time = Instant::now();
                 if let Some(ns) = ctl.ns_handle(ns) {
                     if let Ok(CommandSetHandle::SubsysLocalMemory(ns)) = ns.into_cmd_set_handle() {
-                        let Ok(()) = ns.read(offset + PALETTE_BASE_OFFSET, &mut fetch_buffer)
-                        else {
-                            error!("Failed to read from namespace");
-                            break;
-                        };
+                        match ns.read(PALETTE_BASE_OFFSET + offset, &mut fetch_buffer) {
+                            Ok(()) => {}
+                            Err(e) => {
+                                error!("Failed to read frame: {e}");
+                                break;
+                            }
+                        }
 
-                        PixelFormat::write_bytes(palette, &mut fetch_buffer);
-                        frame.copy_from_slice(&fetch_buffer[PALETTE_LEN..]);
+                        shared.update_from_frame(&fetch_buffer);
+
+                        let image = shared.as_image(&mut rgba);
+                        texture.set(ImageData::Color(Arc::new(image)), TextureOptions::NEAREST);
 
                         ctx.request_repaint();
+                        let cmd_time = time.duration_since(time);
+                        trace!("Command time {}", cmd_time.as_millis());
+
+                        // Sleep thread so we don't attempt to exhaust something.
+                        if let Some(sleep) = cmd_time.checked_sub(Duration::from_millis(3)) {
+                            thread::sleep(sleep)
+                        }
                     } else {
                         error!("Namespace is not SLM");
                     }
