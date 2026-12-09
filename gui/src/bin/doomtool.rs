@@ -403,7 +403,7 @@ struct PixelFormat {
 
 impl PixelFormat {
     fn to_rgba(self) -> [u8; 4] {
-        [self.red, self.green, self.blue, 0]
+        [self.red, self.green, self.blue, 255]
     }
 
     fn write_bytes(this: &mut [Self], mut bytes: &[u8]) {
