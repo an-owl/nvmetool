@@ -4,6 +4,8 @@ use eframe::Frame;
 use egui::load::SizedTexture;
 use egui::{ColorImage, DragValue, Event, Id, ImageData, Modal, TextureHandle, TextureOptions, Ui};
 use nvmetool::nvme::CommandSetHandle;
+use std::fs::File;
+use std::io::Write;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -50,6 +52,8 @@ struct MainWindow {
     mem_ns: u32,
     mem_offset: u64,
     mem_size: u32,
+
+    screencap: Arc<AtomicBool>,
 }
 
 impl MainWindow {
@@ -80,6 +84,7 @@ impl MainWindow {
             mem_ns: 0,
             mem_offset: 0,
             mem_size: 0,
+            screencap: Arc::new(AtomicBool::new(true)),
         }
     }
 }
@@ -102,6 +107,9 @@ impl eframe::App for MainWindow {
         ui.ctx().input(|s| {
             for e in &s.events {
                 if let Event::Key { key, pressed, .. } = e {
+                    if let (egui::Key::P, true) = (key, pressed) {
+                        self.screencap.store(true, Ordering::Relaxed);
+                    }
                     let Some(key) = key_into_ctl(*key) else {
                         continue;
                     };
@@ -258,6 +266,7 @@ impl MainWindow {
         let mut shared = Shared::new();
         let mut texture = self.texture.clone();
         let ctx = self.ctx.clone();
+        let screehshot = self.screencap.clone();
 
         let j = thread::spawn(move || {
             // This reflects the size of the target memory buffer
@@ -288,6 +297,15 @@ impl MainWindow {
 
                         let image = shared.as_image(&mut rgba);
                         texture.set(ImageData::Color(Arc::new(image)), TextureOptions::NEAREST);
+
+                        if let Ok(_) = screehshot.compare_exchange(
+                            true,
+                            false,
+                            Ordering::Relaxed,
+                            Ordering::Relaxed,
+                        ) {
+                            screendump(&rgba);
+                        };
 
                         ctx.request_repaint();
                         let cmd_time = start.elapsed();
@@ -384,6 +402,17 @@ impl MainWindow {
 
         Ok(j)
     }
+}
+
+#[instrument(skip_all)]
+fn screendump(frame: &[u8]) {
+    let mut f = File::create("screenshot.ppm").unwrap();
+
+    f.write_all(b"P6 320 200 255\n").unwrap();
+    for i in frame.chunks(4) {
+        f.write_all(&i[..3]).unwrap();
+    }
+    info!("Dumped screen to 'screenshot.ppm'")
 }
 
 struct Shared {
