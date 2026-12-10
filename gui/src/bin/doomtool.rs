@@ -33,8 +33,6 @@ fn main() {
 
 struct MainWindow {
     ctx: egui::Context,
-    frame_info: Arc<Shared>,
-    rendered_buffer: Vec<u8>,
     texture: TextureHandle,
     program_thread: Option<JoinHandle<anyhow::Result<u64>>>,
     halt: Arc<AtomicBool>,
@@ -69,8 +67,6 @@ impl MainWindow {
                 frame_info.as_image(&mut rendered_buffer),
                 TextureOptions::NEAREST,
             ),
-            rendered_buffer,
-            frame_info: Arc::new(Shared::new()),
             program_thread: None,
             halt: Arc::new(AtomicBool::new(false)),
             key_tx: tx,
@@ -91,10 +87,6 @@ impl MainWindow {
 
 impl eframe::App for MainWindow {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut Frame) {
-        self.texture.set(
-            self.frame_info.as_image(&mut self.rendered_buffer),
-            TextureOptions::NEAREST,
-        );
         ui.image(SizedTexture::from_handle(&self.texture));
 
         if self.ctl.is_none() {
