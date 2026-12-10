@@ -7,13 +7,13 @@ use nvmetool::nvme::CommandSetHandle;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::thread::{JoinHandle, sleep};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use tracing::{Level, debug, error, info, instrument, span, trace, warn};
 
 const DOOM_RESOLUTION: [usize; 2] = [320, 200];
 const RESOLUTION_PIX_COUNT: usize = DOOM_RESOLUTION[0] * DOOM_RESOLUTION[1];
-const PALETTE_LEN: usize = size_of::<[PixelFormat; u8::MAX as usize]>();
+const PALETTE_LEN: usize = size_of::<[PixelFormat; 256]>();
 const PALETTE_BASE_OFFSET: u64 = 256;
 
 fn main() {
@@ -47,6 +47,7 @@ struct MainWindow {
     exec: bool,
 
     ctl: Option<Arc<nvmetool::nvme::NvmeController>>,
+    mem_ns: u32,
     mem_offset: u64,
     mem_size: u32,
 }
@@ -76,6 +77,7 @@ impl MainWindow {
             pmid: 0,
             exec: true,
             ctl: None,
+            mem_ns: 0,
             mem_offset: 0,
             mem_size: 0,
         }
@@ -188,8 +190,9 @@ impl MainWindow {
         trace!("Updating namespaces");
         ctl.ns_fetch()?;
 
+        self.ctl = Some(Arc::new(ctl));
         trace!("Fetching namespace");
-        let Some(ns) = ctl.ns_handle(self.namespace) else {
+        let Some(ns) = self.ctl.as_ref().unwrap().ns_handle(self.namespace) else {
             bail!("No such namespace");
         };
 
@@ -210,6 +213,7 @@ impl MainWindow {
 
         self.mem_offset = range.offset();
         self.mem_size = range.size();
+        self.mem_ns = range.namespace();
 
         let pmid = self.pmid;
 
@@ -248,7 +252,7 @@ impl MainWindow {
             .as_ref()
             .cloned()
             .ok_or(anyhow!("Controller not loaded"))?;
-        let ns = self.namespace;
+        let ns = self.mem_ns;
         let offset = self.mem_offset;
         let term = self.halt.clone();
         let mut shared = Shared::new();
@@ -257,6 +261,7 @@ impl MainWindow {
 
         let j = thread::spawn(move || {
             // This reflects the size of the target memory buffer
+            debug!("Using fetch buffer {PALETTE_LEN} + {RESOLUTION_PIX_COUNT}");
             let mut fetch_buffer = vec![0u8; PALETTE_LEN + RESOLUTION_PIX_COUNT];
             let mut rgba = vec![];
 
@@ -268,7 +273,7 @@ impl MainWindow {
                     break;
                 }
 
-                let time = Instant::now();
+                let start = Instant::now();
                 if let Some(ns) = ctl.ns_handle(ns) {
                     if let Ok(CommandSetHandle::SubsysLocalMemory(ns)) = ns.into_cmd_set_handle() {
                         match ns.read(PALETTE_BASE_OFFSET + offset, &mut fetch_buffer) {
@@ -285,18 +290,21 @@ impl MainWindow {
                         texture.set(ImageData::Color(Arc::new(image)), TextureOptions::NEAREST);
 
                         ctx.request_repaint();
-                        let cmd_time = time.duration_since(time);
-                        trace!("Command time {}", cmd_time.as_millis());
+                        let cmd_time = start.elapsed();
+                        debug!("Command time {}", cmd_time.as_millis());
 
                         // Sleep thread so we don't attempt to exhaust something.
-                        if let Some(sleep) = cmd_time.checked_sub(Duration::from_millis(3)) {
+                        if let Some(sleep) = Duration::from_millis(3).checked_sub(cmd_time) {
+                            debug!("Frame yield");
                             thread::sleep(sleep)
                         }
                     } else {
                         error!("Namespace is not SLM");
+                        break;
                     }
                 } else {
                     error!("No such namespace");
+                    break;
                 }
             }
         });
@@ -310,14 +318,14 @@ impl MainWindow {
             .as_ref()
             .cloned()
             .ok_or(anyhow!("Controller not loaded"))?;
-        let ns = self.namespace;
+        let ns = self.mem_ns;
         let offset = self.mem_offset;
         let term = self.halt.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         self.key_tx = tx;
 
         let j = thread::spawn(move || {
-            let span = span!(Level::INFO, "Input thread");
+            let span = span!(Level::INFO, "Input thread", mem_ns = ns);
             let _entered = span.enter();
             let mut control_buffer = vec![0u8; 32];
 
@@ -357,7 +365,7 @@ impl MainWindow {
                             break;
                         };
 
-                        match ns.write(0, &mut control_buffer) {
+                        match ns.write(offset, &mut control_buffer) {
                             Ok(_) => {}
                             Err(e) => {
                                 error!("Failed to write control buffer: {e}");
@@ -371,6 +379,7 @@ impl MainWindow {
             } else {
                 error!("No such namespace");
             }
+            warn!("Exited frame fetch");
         });
 
         Ok(j)
