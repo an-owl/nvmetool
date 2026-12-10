@@ -1,6 +1,6 @@
 use crate::controls::key_into_ctl;
 use anyhow::{anyhow, bail};
-use eframe::Frame;
+use eframe::{Frame, NativeOptions};
 use egui::load::SizedTexture;
 use egui::{ColorImage, DragValue, Event, Id, ImageData, Modal, TextureHandle, TextureOptions, Ui};
 use nvmetool::nvme::CommandSetHandle;
@@ -23,9 +23,13 @@ fn main() {
         .with_max_level(Level::DEBUG)
         .init();
 
+    let mut options = NativeOptions::default();
+    options.viewport.inner_size = Some(egui::vec2(320.0, 200.0));
+    options.viewport.min_inner_size = Some(egui::vec2(320.0, 200.0));
+    options.viewport.max_inner_size = Some(egui::vec2(320.0, 200.0));
     eframe::run_native(
         "DOOMtool",
-        eframe::NativeOptions::default(),
+        options,
         Box::new(|cc| Ok(Box::new(MainWindow::new(cc)))),
     )
     .unwrap();
