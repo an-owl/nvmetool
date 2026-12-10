@@ -11,7 +11,7 @@ use tracing::{error, info, instrument, warn};
 const NVME_MAGIC: char = 'N';
 const NVME_ADMIN_CMD: u8 = 0x41;
 const NVME_IO_CMD: usize = 0x43;
-const DEFAULT_TIMEOUT: u32 = 500;
+const DEFAULT_TIMEOUT: u32 = 0;
 
 pub mod compute;
 pub mod subsys_mem;
