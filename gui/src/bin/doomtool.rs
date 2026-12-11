@@ -122,6 +122,7 @@ impl eframe::App for MainWindow {
                     Ok(Err(e)) => self.set_error(e.to_string()),
                     Err(_) => self.set_error("Program thread crashed".to_string()),
                 }
+                self.cleanup();
             }
         }
     }
@@ -234,6 +235,7 @@ impl MainWindow {
                 rc
             }));
         };
+        self.halt.store(false, Ordering::Relaxed);
 
         self.frame_get_thread()?;
         self.send_key_thread()?;
