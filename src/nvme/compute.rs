@@ -67,7 +67,7 @@ impl OwnedComputeNsHandle {
             cdw13: (cparm[1] >> 32) as u32,
             cdw14: 0,
             cdw15: 0,
-            timeout_ms: 0,
+            timeout_ms: u32::MAX,
             result: 0,
             phantom: Default::default(),
         };

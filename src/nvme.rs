@@ -241,7 +241,7 @@ impl NvmeCmd<'static> {
             cdw13: 0,
             cdw14: 0,
             cdw15: 0,
-            timeout_ms: 0,
+            timeout_ms: DEFAULT_TIMEOUT,
             result: 0,
             phantom: PhantomData,
         }
